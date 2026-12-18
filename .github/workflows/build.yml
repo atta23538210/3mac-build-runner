@@ -7,6 +7,10 @@ on:
         description: 'Branch, tag or SHA of atta23538210/3mac to build'
         required: false
         default: 'main'
+      api_base:
+        description: 'API_BASE baked into the app'
+        required: false
+        default: 'https://threemak.pythonanywhere.com'
   push:
     branches: [main]
 
@@ -76,7 +80,7 @@ jobs:
           tail -8 android/app/build.gradle.kts
 
       - name: Build release APK
-        run: flutter build apk --release --split-per-abi --target-platform android-arm64 --dart-define=API_BASE=https://threemak.pythonanywhere.com
+        run: flutter build apk --release --split-per-abi --target-platform android-arm64 --dart-define=API_BASE=${{ inputs.api_base || 'https://threemak.pythonanywhere.com' }}
 
       - name: Show outputs
         run: |
