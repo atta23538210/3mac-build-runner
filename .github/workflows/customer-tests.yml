@@ -1,0 +1,44 @@
+name: Customer tests (full output)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        required: false
+        default: 'user-edits'
+      test_path:
+        required: false
+        default: 'test/profile_identity_test.dart'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/apps/customer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.source_ref }}
+          path: src
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - name: Run tests (full output)
+        run: |
+          set +e
+          flutter test ${{ inputs.test_path }} 2>&1 | tee /tmp/t.log | grep -E "^[0-9]+:[0-9]+ \+[0-9]+|\[E\]|Expected:|Actual:|Which:|^  package:|Test failed|failed$" | head -200
+          echo "---- tail ----"
+          tail -60 /tmp/t.log
