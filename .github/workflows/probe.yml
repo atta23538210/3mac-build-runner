@@ -1,0 +1,15 @@
+name: probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Runner check
+        run: |
+          echo "public repo runner works"
+          uname -a
+          nproc
+          free -h | head -2
