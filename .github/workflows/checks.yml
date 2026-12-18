@@ -1,0 +1,47 @@
+name: Checks (analyze + tests)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Branch, tag or SHA of atta23538210/3mac to check'
+        required: false
+        default: 'user-edits'
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [customer, partner, driver, admin]
+    defaults:
+      run:
+        working-directory: src/apps/${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.source_ref }}
+          path: src
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - name: flutter analyze
+        run: flutter analyze 2>&1 | tail -60
+        continue-on-error: true
+      - name: flutter test
+        run: flutter test 2>&1 | tail -80
+        continue-on-error: true
