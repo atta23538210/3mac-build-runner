@@ -2,6 +2,11 @@ name: Build 3mac APKs
 
 on:
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Branch, tag or SHA of atta23538210/3mac to build'
+        required: false
+        default: 'main'
   push:
     branches: [main]
 
@@ -25,6 +30,7 @@ jobs:
         with:
           repository: atta23538210/3mac
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.source_ref || 'main' }}
           path: src
 
       - name: Set up Java 17
@@ -88,7 +94,7 @@ jobs:
           "$BT/aapt" dump badging "$APK" | head -5
           sha256sum "$APK"
 
-      - name: Assert versionCode 4040 and release certificate
+      - name: Assert release certificate
         run: |
           set -e
           BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
@@ -99,9 +105,8 @@ jobs:
           echo "app=${{ matrix.app }}"
           echo "versionCode=$VC"
           echo "certSha256=$CERT"
-          [ "$VC" = "4040" ] || { echo "::error::${{ matrix.app }} versionCode is $VC, expected 4040"; exit 1; }
           [ "$CERT" = "$EXPECTED" ] || { echo "::error::${{ matrix.app }} signing certificate mismatch"; exit 1; }
-          echo "OK: ${{ matrix.app }} has versionCode 4040 and the release certificate"
+          echo "OK: ${{ matrix.app }} signed with the release certificate (versionCode $VC)"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
