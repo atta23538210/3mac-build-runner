@@ -1,0 +1,67 @@
+name: Deploy backend to PythonAnywhere
+
+# ينشر كود 3mac-backend على PythonAnywhere ثم يعيد التحميل، وبعدها يتحقق حي.
+# محتاج سر واحد: PA_API_TOKEN (من pythonanywhere.com → Account → API token).
+# ملاحظة: قاعدة البيانات على الاستضافة مش بتترفع ومش بتتمسح — النشر ملفات بس.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Branch of atta23538210/3mac-backend to deploy'
+        required: false
+        default: 'main'
+      verify:
+        description: 'Verify live after deploy'
+        required: false
+        default: 'true'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-pa
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy + verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout backend
+        uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac-backend
+          ssh-key: ${{ secrets.DEPLOY_KEY_BACKEND }}
+          ref: ${{ inputs.source_ref }}
+          path: backend
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Deploy to PythonAnywhere
+        working-directory: backend
+        env:
+          PA_TOKEN: ${{ secrets.PA_API_TOKEN }}
+          PA_USER: threemak
+          PA_DOMAIN: threemak.pythonanywhere.com
+          PA_APP_DIR: /home/threemak/3mac-server
+        run: python3 tools/deploy_pa.py
+
+      - name: Wait for reload
+        if: ${{ inputs.verify == 'true' }}
+        run: sleep 12
+
+      - name: Verify live data
+        if: ${{ inputs.verify == 'true' }}
+        run: |
+          set -e
+          echo "--- /v1/settings ---"
+          curl -sS -m 30 https://threemak.pythonanywhere.com/v1/settings -o settings.json
+          python3 -c "import json,sys; d=json.load(open('settings.json')); s=[x['name'] for x in d.get('sections',[])]; print('sections:',len(s),s); print('delv_fee',d.get('delv_fee'),'min_order',d.get('min_order')); sys.exit(0 if len(s)==5 else 1)"
+          echo "--- /v1/restaurants ---"
+          curl -sS -m 30 https://threemak.pythonanywhere.com/v1/restaurants -o rest.json
+          python3 -c "import json,sys; d=json.load(open('rest.json')); it=d.get('items',[]); print('restaurants:',len(it)); [print(' -',r.get('id'),r.get('name'),'|',r.get('section')) for r in it]; sys.exit(0 if len(it)>=9 else 1)"
+          echo "OK: PA has 5 sections and >=9 restaurants"
