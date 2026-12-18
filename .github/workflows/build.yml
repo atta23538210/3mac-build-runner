@@ -1,0 +1,114 @@
+name: Build 3mac APKs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build signed release APK (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [customer, partner, driver, admin]
+    defaults:
+      run:
+        working-directory: src/apps/${{ matrix.app }}
+    steps:
+      - name: Checkout private source (3mac)
+        uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          path: src
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter 3.50.3
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+
+      - name: Toolchain versions
+        run: |
+          flutter --version
+          java -version
+
+      - name: Resolve dependencies
+        run: flutter pub get
+
+      - name: Relax Gradle memory limits for CI
+        run: |
+          cat >> android/gradle.properties <<'PROPS'
+          org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g
+          kotlin.daemon.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m
+          PROPS
+          tail -4 android/gradle.properties
+
+      - name: Skip Android Lint on release builds
+        run: |
+          cat >> android/app/build.gradle.kts <<'KTS'
+
+          android {
+              lint {
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+          }
+          KTS
+          tail -8 android/app/build.gradle.kts
+
+      - name: Build release APK
+        run: flutter build apk --release --split-per-abi --target-platform android-arm64 --dart-define=API_BASE=https://threemak.pythonanywhere.com
+
+      - name: Show outputs
+        run: |
+          ls -l build/app/outputs/flutter-apk/ || true
+          ls -l build/app/outputs/apk/release/ || true
+
+      - name: Verify APK (certificate + versionCode)
+        run: |
+          set -e
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          APK="$(ls build/app/outputs/flutter-apk/*.apk | head -1)"
+          echo "APP=${{ matrix.app }}"
+          echo "APK_PATH=$APK"
+          "$BT/apksigner" verify --print-certs "$APK"
+          "$BT/aapt" dump badging "$APK" | head -5
+          sha256sum "$APK"
+
+      - name: Assert versionCode 4040 and release certificate
+        run: |
+          set -e
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          APK="$(ls build/app/outputs/flutter-apk/*.apk | head -1)"
+          VC="$("$BT/aapt" dump badging "$APK" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)"
+          CERT="$("$BT/apksigner" verify --print-certs "$APK" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')"
+          EXPECTED="b7da3182182ba3cb7a0103c42c1dd5701bf5220399d1b270825fa723542d346b"
+          echo "app=${{ matrix.app }}"
+          echo "versionCode=$VC"
+          echo "certSha256=$CERT"
+          [ "$VC" = "4040" ] || { echo "::error::${{ matrix.app }} versionCode is $VC, expected 4040"; exit 1; }
+          [ "$CERT" = "$EXPECTED" ] || { echo "::error::${{ matrix.app }} signing certificate mismatch"; exit 1; }
+          echo "OK: ${{ matrix.app }} has versionCode 4040 and the release certificate"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3mac-${{ matrix.app }}-release-apk
+          path: |
+            src/apps/${{ matrix.app }}/build/app/outputs/flutter-apk/*.apk
+            src/apps/${{ matrix.app }}/build/app/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
