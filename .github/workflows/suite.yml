@@ -1,0 +1,74 @@
+name: Suite (all tests, all apps)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Branch, tag or SHA of atta23538210/3mac to test'
+        required: false
+        default: 'main'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [customer, partner, driver, admin]
+    defaults:
+      run:
+        working-directory: src/apps/${{ matrix.app }}
+    steps:
+      - name: Checkout private source (3mac)
+        uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.source_ref || 'main' }}
+          path: src
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter 3.50.3
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+
+      - name: Resolve dependencies
+        run: flutter pub get
+
+      - name: Run every test file
+        id: tests
+        run: |
+          set +e
+          FILES="$(find test -name '*_test.dart' | sort)"
+          echo "عدد ملفات التست: $(echo "$FILES" | wc -l)"
+          flutter test --reporter expanded $FILES > /tmp/suite.log 2>&1
+          RC=$?
+          echo "---- ملخص ----"
+          tail -3 /tmp/suite.log
+          echo "---- فشل ----"
+          grep -E "\[E\]|^\s*(Expected|Actual|Which):|^[0-9]+:[0-9]+ \+[0-9]+ -[0-9]+:" /tmp/suite.log | head -120
+          echo "---- ملفات فاشلة ----"
+          grep -E "^Failing tests:" -A 200 /tmp/suite.log | head -200
+          echo "exit=$RC"
+          exit $RC
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: suite-log-${{ matrix.app }}
+          path: /tmp/suite.log
+          if-no-files-found: warn
+          retention-days: 7

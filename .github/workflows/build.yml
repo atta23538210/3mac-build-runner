@@ -11,8 +11,8 @@ on:
         description: 'API_BASE baked into the app'
         required: false
         default: 'https://threemak.pythonanywhere.com'
-  push:
-    branches: [main]
+  # push مؤقتًا مقفول: أي push على main كان بيبني ٤ APK من غير طلب.
+  # البناء دلوقتي بـworkflow_dispatch بس (19 ديسمبر).
 
 permissions:
   contents: read
