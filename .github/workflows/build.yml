@@ -95,8 +95,16 @@ jobs:
           KTS
           tail -8 android/app/build.gradle.kts
 
+      # رقم النسخة الظاهر في التطبيق من نفس مصدر الحقيقة (pubspec) — مفيش رقم مكتوب بالإيد.
+      - name: Read version name from pubspec
+        id: ver
+        run: |
+          V="$(sed -n 's/^version:[[:space:]]*\([^+]*\).*/\1/p' pubspec.yaml | head -1)"
+          echo "version_name=$V" >> "$GITHUB_OUTPUT"
+          echo "APP_VERSION=$V"
+
       - name: Build release APK
-        run: flutter build apk --release --split-per-abi --target-platform android-arm64 --dart-define=API_BASE=${{ inputs.api_base || 'https://threemak.pythonanywhere.com' }}
+        run: flutter build apk --release --split-per-abi --target-platform android-arm64 --dart-define=API_BASE=${{ inputs.api_base || 'https://threemak.pythonanywhere.com' }} --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }}
 
       - name: Show outputs
         run: |
