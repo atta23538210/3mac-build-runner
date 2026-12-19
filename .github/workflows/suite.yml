@@ -23,6 +23,11 @@ jobs:
       run:
         working-directory: src/apps/${{ matrix.app }}
     steps:
+      - name: Checkout the CI repo (for the fonts the tests load)
+        uses: actions/checkout@v4
+        with:
+          path: ci
+
       - name: Checkout private source (3mac)
         uses: actions/checkout@v4
         with:
@@ -36,8 +41,8 @@ jobs:
           set -e
           sudo apt-get install -y -qq fonts-dejavu-core > /dev/null 2>&1 || true
           sudo mkdir -p /usr/share/fonts/truetype/noto
-          sudo cp "$GITHUB_WORKSPACE/fonts/NotoSansArabic-Regular.ttf" /usr/share/fonts/truetype/noto/
-          sudo cp "$GITHUB_WORKSPACE/fonts/NotoSansArabic-Bold.ttf" /usr/share/fonts/truetype/noto/
+          sudo cp "$GITHUB_WORKSPACE/ci/fonts/NotoSansArabic-Regular.ttf" /usr/share/fonts/truetype/noto/
+          sudo cp "$GITHUB_WORKSPACE/ci/fonts/NotoSansArabic-Bold.ttf" /usr/share/fonts/truetype/noto/
           sha256sum /usr/share/fonts/truetype/noto/NotoSansArabic-*.ttf
           ls -l /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 
