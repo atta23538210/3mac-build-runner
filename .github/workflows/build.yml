@@ -55,6 +55,22 @@ jobs:
           flutter --version
           java -version
 
+      # التوقيع من أسرار الـCI — الـkeystore مابقاش في الريبو (١٩ ديسمبر).
+      # غيابه = بناء بتوقيع debug، والسيرفر بيرفض التحديث، فالخطوة دي إلزامية.
+      - name: Write signing config from secrets
+        run: |
+          set -e
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/key.jks
+          {
+            echo "storeFile=../key.jks"
+            echo "storePassword=${{ secrets.ANDROID_STORE_PASSWORD }}"
+            echo "keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}"
+            echo "keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}"
+          } > android/key.properties
+          chmod 600 android/key.jks android/key.properties
+          test -s android/key.jks || { echo "::error::keystore secret missing"; exit 1; }
+          test -s android/key.properties || { echo "::error::key.properties not written"; exit 1; }
+
       - name: Resolve dependencies
         run: flutter pub get
 
