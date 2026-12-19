@@ -1,0 +1,59 @@
+name: Web build (one app)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: 'customer | partner | driver | admin'
+        required: true
+        default: 'admin'
+      source_ref:
+        required: false
+        default: 'main'
+      api_base:
+        required: false
+        default: 'https://threemak.pythonanywhere.com'
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    name: Web (${{ inputs.app }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/apps/${{ inputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.source_ref || 'main' }}
+          path: src
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - name: Build web
+        run: |
+          set -e
+          flutter build web --release \
+            --base-href /web/${{ inputs.app }}/ \
+            --dart-define=API_BASE=${{ inputs.api_base || 'https://threemak.pythonanywhere.com' }}
+          du -sh build/web
+      - name: Pack
+        run: |
+          set -e
+          cd build/web
+          tar -czf /tmp/web-${{ inputs.app }}.tar.gz .
+          ls -l /tmp/web-${{ inputs.app }}.tar.gz
+          sha256sum /tmp/web-${{ inputs.app }}.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-${{ inputs.app }}
+          path: /tmp/web-${{ inputs.app }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
