@@ -1,0 +1,71 @@
+name: Web builds
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Branch, tag or SHA of atta23538210/3mac to build for web'
+        required: false
+        default: 'main'
+      api_base:
+        description: 'API_BASE baked into the web app'
+        required: false
+        default: 'https://threemak.pythonanywhere.com'
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    name: Web (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [customer, partner, driver, admin]
+    defaults:
+      run:
+        working-directory: src/apps/${{ matrix.app }}
+    steps:
+      - name: Checkout private source (3mac)
+        uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.source_ref || 'main' }}
+          path: src
+
+      - name: Set up Flutter 3.50.3
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+
+      - name: Resolve dependencies
+        run: flutter pub get
+
+      - name: Build web
+        run: |
+          set -e
+          flutter build web --release \
+            --base-href /web/${{ matrix.app }}/ \
+            --dart-define=API_BASE=${{ inputs.api_base || 'https://threemak.pythonanywhere.com' }}
+          echo "---- size ----"
+          du -sh build/web
+          find build/web -maxdepth 1 | head -20
+
+      - name: Pack
+        run: |
+          set -e
+          cd build/web
+          tar -czf /tmp/web-${{ matrix.app }}.tar.gz .
+          ls -l /tmp/web-${{ matrix.app }}.tar.gz
+
+      - name: Upload web bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-${{ matrix.app }}
+          path: /tmp/web-${{ matrix.app }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
