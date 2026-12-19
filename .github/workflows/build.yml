@@ -103,8 +103,25 @@ jobs:
           echo "version_name=$V" >> "$GITHUB_OUTPUT"
           echo "APP_VERSION=$V"
 
+      # Maven Central بيرد 429 (Too Many Requests) على runners بتاعة GitHub من
+      # وقت للتاني، فالبناء بيفشل من غير أي مشكلة في الكود. ٣ محاولات بمهلة.
       - name: Build release APK
-        run: flutter build apk --release --split-per-abi --target-platform android-arm64 --dart-define=API_BASE=${{ inputs.api_base || 'https://threemak.pythonanywhere.com' }} --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }}
+        run: |
+          set -e
+          for attempt in 1 2 3; do
+            echo "::group::flutter build apk — attempt $attempt"
+            if flutter build apk --release --split-per-abi --target-platform android-arm64 \
+              --dart-define=API_BASE=${{ inputs.api_base || 'https://threemak.pythonanywhere.com' }} \
+              --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }}; then
+              echo "::endgroup::"
+              exit 0
+            fi
+            echo "::endgroup::"
+            echo "::warning::attempt $attempt failed (غالبًا 429 من Maven Central) — إعادة محاولة بعد ٩٠ ثانية"
+            sleep 90
+          done
+          echo "::error::البناء فشل بعد ٣ محاولات"
+          exit 1
 
       - name: Show outputs
         run: |
