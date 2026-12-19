@@ -11,6 +11,10 @@ on:
         description: 'API_BASE baked into the app'
         required: false
         default: 'https://threemak.pythonanywhere.com'
+      app:
+        description: 'customer | partner | driver | admin | all (all = الأربعة متوازي)'
+        required: false
+        default: 'all'
   # push مؤقتًا مقفول: أي push على main كان بيبني ٤ APK من غير طلب.
   # البناء دلوقتي بـworkflow_dispatch بس (19 ديسمبر).
 
@@ -24,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [customer, partner, driver, admin]
+        app: ${{ fromJSON(inputs.app == 'all' && '["customer","partner","driver","admin"]' || format('["{0}"]', inputs.app)) }}
     defaults:
       run:
         working-directory: src/apps/${{ matrix.app }}
