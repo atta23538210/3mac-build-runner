@@ -45,6 +45,9 @@ jobs:
           sudo cp "$GITHUB_WORKSPACE/ci/fonts/NotoSansArabic-Bold.ttf" /usr/share/fonts/truetype/noto/
           sha256sum /usr/share/fonts/truetype/noto/NotoSansArabic-*.ttf
           ls -l /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          # تستات اللقطات في الطيار بتكتب PNG في /downloads/shots (زي جهاز التطوير)
+          sudo mkdir -p /downloads/shots
+          sudo chmod -R 777 /downloads
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
