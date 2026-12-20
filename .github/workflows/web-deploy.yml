@@ -1,0 +1,51 @@
+name: Deploy web to PythonAnywhere
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Web builds run id to deploy (its artifacts)'
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download web artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: web-*
+          path: dist
+          merge-multiple: false
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+      - name: Pack tarballs
+        run: |
+          set -e
+          mkdir -p out
+          ls dist
+          for app in customer partner driver admin; do
+            d=$(find dist -maxdepth 2 -type d -name "$app" | head -1)
+            [ -n "$d" ] || { echo "no dir for $app"; exit 1; }
+            tar czf out/$app.tgz -C "$d" .
+            ls -lh out/$app.tgz
+          done
+      - name: Upload + extract on PythonAnywhere
+        env:
+          PA_TOKEN: ${{ secrets.PA_API_TOKEN }}
+          PA_USER: threemak
+        run: python3 tools/web_deploy_pa.py --dir out
+      - name: Verify live
+        run: |
+          set -e
+          for app in customer partner driver admin; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -m 30 "https://threemak.pythonanywhere.com/web/$app/")
+            echo "$app $code"
+            [ "$code" = "200" ] || exit 1
+          done
