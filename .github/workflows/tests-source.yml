@@ -53,9 +53,9 @@ jobs:
         run: |
           SHA="${{ steps.tip.outputs.sha }}"
           if [ -z "$SHA" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; echo "مفيش SHA"; exit 0; fi
-          if [ -f "state/tried-$SHA" ]; then
+          if [ -f "state/pass-$SHA" ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "الكوميت $SHA اتجرّب قبل كده — مش هعيد"
+            echo "الكوميت $SHA عدّى قبل كده — مش هعيد"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
