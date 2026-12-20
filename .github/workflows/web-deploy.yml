@@ -31,7 +31,7 @@ jobs:
           mkdir -p out
           ls dist
           for app in customer partner driver admin; do
-            d=$(find dist -maxdepth 2 -type d -name "$app" | head -1)
+            d=$(find dist -maxdepth 3 -type d -name "web-$app" | head -1); [ -n "$d" ] || d=$(find dist -maxdepth 3 -type d -name "$app" | head -1)
             [ -n "$d" ] || { echo "no dir for $app"; exit 1; }
             tar czf out/$app.tgz -C "$d" .
             ls -lh out/$app.tgz
