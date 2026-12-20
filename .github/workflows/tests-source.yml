@@ -41,7 +41,11 @@ jobs:
           REF="${{ inputs.ref }}"
           REF="${REF:-fix/defects-batch}"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
-          SHA=$(git ls-remote git@github.com:atta23538210/3mac.git "$REF" | awk '{print $1}' | head -1)
+          if [ ${#REF} -eq 40 ]; then
+            SHA="$REF"          # كوميت بالـSHA الكامل
+          else
+            SHA=$(git ls-remote git@github.com:atta23538210/3mac.git "$REF" | awk '{print $1}' | head -1)
+          fi
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "آخر كوميت على $REF: $SHA"
       - name: اتجرّب قبل كده؟
