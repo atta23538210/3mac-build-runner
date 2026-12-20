@@ -1,0 +1,185 @@
+name: Tests (source branch)
+
+# 20 ديسمبر 2026: المستودع الخاص 3mac مش قادر يشغّل Actions (مدفوعات/حد صرف).
+# فالتستات بتتجرى هنا في المستودع العام (دقايق مجانية) على نفس الكود،
+# بسحب الفرع بمفتاح النشر الموجود، وتكتب علامة نجاح لكل كوميت في state/pass-<sha>.
+# بناء الـAPK في build.yml بيسأل على العلامة دي قبل أي بناء — فالفشل بيمنع النشر.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'فرع أو SHA من atta23538210/3mac'
+        required: false
+        default: 'fix/defects-batch'
+  schedule:
+    - cron: '*/10 * * * *'   # كل ١٠ دقايق: لو فيه كوميت جديد على fix/defects-batch يتجرّب، ولو مفيش بيتخطى
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tests-source
+  cancel-in-progress: false
+
+jobs:
+  changed:
+    name: فيه كوميت جديد؟
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.tip.outputs.sha }}
+      run: ${{ steps.dec.outputs.run }}
+      ref: ${{ steps.tip.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+      - name: أجيب آخر كوميت على الفرع
+        id: tip
+        run: |
+          REF="${{ inputs.ref }}"
+          REF="${REF:-fix/defects-batch}"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          SHA=$(git ls-remote git@github.com:atta23538210/3mac.git "$REF" | awk '{print $1}' | head -1)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "آخر كوميت على $REF: $SHA"
+      - name: اتجرّب قبل كده؟
+        id: dec
+        run: |
+          SHA="${{ steps.tip.outputs.sha }}"
+          if [ -z "$SHA" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; echo "مفيش SHA"; exit 0; fi
+          if [ -f "state/tried-$SHA" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "الكوميت $SHA اتجرّب قبل كده — مش هعيد"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  packages:
+    name: packages
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ needs.changed.outputs.sha }}
+      - name: خطوط التستات البصرية
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core fonts-noto-core fonts-noto-extra
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+      - name: تحليل + تستات الحزم
+        run: |
+          set -u
+          RED=0
+          for target in packages/core packages/realtime packages/ui packages/updater packages/map_picker; do
+            echo "=== $target"
+            ( cd "$target" && flutter pub get >/dev/null 2>&1 && flutter analyze && flutter test ) || RED=1
+          done
+          exit $RED
+
+  customer-partner:
+    name: customer+partner
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ needs.changed.outputs.sha }}
+      - name: خطوط التستات البصرية
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core fonts-noto-core fonts-noto-extra
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+      - name: تحليل + تستات customer وpartner
+        run: |
+          set -u
+          RED=0
+          for target in apps/customer apps/partner; do
+            echo "=== $target"
+            ( cd "$target" && flutter pub get >/dev/null 2>&1 && flutter analyze && flutter test ) || RED=1
+          done
+          exit $RED
+      - name: صور فروق الـgolden
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-failures-customer-partner
+          path: |
+            apps/customer/test/failures/**
+            apps/partner/test/failures/**
+          if-no-files-found: ignore
+
+  driver-admin:
+    name: driver+admin
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ needs.changed.outputs.sha }}
+      - name: خطوط التستات البصرية
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core fonts-noto-core fonts-noto-extra
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+      - name: تحليل + تستات driver وadmin
+        run: |
+          set -u
+          RED=0
+          for target in apps/driver apps/admin; do
+            echo "=== $target"
+            ( cd "$target" && flutter pub get >/dev/null 2>&1 && flutter analyze && flutter test ) || RED=1
+          done
+          exit $RED
+      - name: صور فروق الـgolden
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-failures-driver-admin
+          path: |
+            apps/driver/test/failures/**
+            apps/admin/test/failures/**
+          if-no-files-found: ignore
+
+  record:
+    name: تسجيل النتيجة
+    needs: [changed, packages, customer-partner, driver-admin]
+    if: always() && needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: أكتب العلامة (نجح/فشل) للكوميت ده
+        run: |
+          SHA="${{ needs.changed.outputs.sha }}"
+          mkdir -p state
+          echo "${{ needs.changed.outputs.ref }} $(date -u +%FT%TZ)" > "state/tried-$SHA"
+          if [ "${{ needs.packages.result }}" = "success" ] && \
+             [ "${{ needs.customer-partner.result }}" = "success" ] && \
+             [ "${{ needs.driver-admin.result }}" = "success" ]; then
+            echo "$SHA $(date -u +%FT%TZ) كل التستات خضرا" > "state/pass-$SHA"
+            echo "النتيجة: نجاح — البناء مسموح لهذا الكوميت"
+          else
+            echo "النتيجة: فشل — البناء ممنوع لهذا الكوميت"
+          fi
+          git config user.name "ci"
+          git config user.email "ci@users.noreply.github.com"
+          git add state
+          git commit -m "CI: نتيجة تستات $SHA" || echo "مفيش تغيير"
+          git push
