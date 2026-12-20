@@ -22,8 +22,32 @@ permissions:
   contents: read
 
 jobs:
+  # 20 ديسمبر 2026 (قرار محمود): الفشل يمنع النشر — مفيش بناء ولا رفع لكوميت
+  # تستاته مش خضرا. العلامة بيكتبها workflow «Tests (source branch)» في state/pass-<sha>.
+  gate:
+    name: تستات الكوميت خضرا؟
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.source_ref || 'main' }}
+      - name: تحقق من علامة النجاح
+        run: |
+          SHA=$(git rev-parse HEAD)
+          echo "الكوميت المطلوب بناءه: $SHA"
+          if curl -sf -o /dev/null -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+             "https://api.github.com/repos/atta23538210/3mac-build-runner/contents/state/pass-$SHA"; then
+            echo "التستات خضرا لهذا الكوميت — البناء مسموح"
+          else
+            echo "::error::تستات الكوميت $SHA مش خضرا (أو لسه ماتجرّبتش) — البناء ممنوع"
+            exit 1
+          fi
+
   build:
     name: Build signed release APK (${{ matrix.app }})
+    needs: gate
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
