@@ -12,9 +12,21 @@ on:
         required: false
         default: 'https://threemak.pythonanywhere.com'
       app:
-        description: 'customer | partner | driver | admin | all (all = الأربعة متوازي)'
+        description: 'customer | partner | driver | admin | map | all (all = الأربعة متوازي)'
         required: false
         default: 'all'
+      target_platform:
+        description: 'android-arm64 | android-arm64,android-arm (universal)'
+        required: false
+        default: 'android-arm64'
+      split_per_abi:
+        description: 'true = APK لكل معمارية · false = APK واحد universal'
+        required: false
+        default: 'true'
+      skip_gate:
+        description: 'تخطي بوابة التستات (لازم سبب واضح) — true/false'
+        required: false
+        default: 'false'
   # push مؤقتًا مقفول: أي push على main كان بيبني ٤ APK من غير طلب.
   # البناء دلوقتي بـworkflow_dispatch بس (19 ديسمبر).
 
@@ -35,6 +47,10 @@ jobs:
           ref: ${{ inputs.source_ref || 'main' }}
       - name: تحقق من علامة النجاح
         run: |
+          if [ "${{ inputs.skip_gate }}" = "true" ]; then
+            echo "::warning::البوابة اتخطّت بطلب يدوي (skip_gate=true)"
+            exit 0
+          fi
           SHA=$(git rev-parse HEAD)
           echo "الكوميت المطلوب بناءه: $SHA"
           if curl -sf -o /dev/null -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
@@ -138,7 +154,7 @@ jobs:
           set -e
           for attempt in 1 2 3; do
             echo "::group::flutter build apk — attempt $attempt"
-            if flutter build apk --release --split-per-abi --target-platform android-arm64 \
+            if flutter build apk --release ${{ inputs.split_per_abi == 'true' && '--split-per-abi' || '' }} --target-platform ${{ inputs.target_platform || 'android-arm64' }} \
               --dart-define=API_BASE=${{ inputs.api_base || 'https://threemak.pythonanywhere.com' }} \
               --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }}; then
               echo "::endgroup::"
