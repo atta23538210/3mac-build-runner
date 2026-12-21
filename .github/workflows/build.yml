@@ -27,6 +27,10 @@ on:
         description: 'تخطي بوابة التستات (لازم سبب واضح) — true/false'
         required: false
         default: 'false'
+      orderlog_root_pubs:
+        description: 'المفاتيح العامة لجذر السجل (base64url، مفصولة بفاصلة) — عام مش سر؛ فاضي = الوضع بلا سيرفر مقفول'
+        required: false
+        default: ''
   # push مؤقتًا مقفول: أي push على main كان بيبني ٤ APK من غير طلب.
   # البناء دلوقتي بـworkflow_dispatch بس (19 ديسمبر).
 
@@ -165,7 +169,8 @@ jobs:
               --dart-define=API_BASE=${{ inputs.api_base || 'https://mac3-v3.752atta.workers.dev' }} \
               --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }} \
               --dart-define=APP_VERSION_CODE=${{ steps.ver.outputs.version_code }} \
-              --dart-define=APP_COMMIT=${{ steps.ver.outputs.commit }}; then
+              --dart-define=APP_COMMIT=${{ steps.ver.outputs.commit }} \
+              --dart-define=ORDERLOG_ROOT_PUBS=${{ inputs.orderlog_root_pubs }}; then
               echo "::endgroup::"
               exit 0
             fi
