@@ -10,7 +10,7 @@ on:
       api_base:
         description: 'API_BASE baked into the app'
         required: false
-        default: 'https://threemak.pythonanywhere.com'
+        default: 'https://mac3-v3.752atta.workers.dev'
       app:
         description: 'customer | partner | driver | admin | map | all (all = الأربعة متوازي)'
         required: false
@@ -155,7 +155,7 @@ jobs:
           for attempt in 1 2 3; do
             echo "::group::flutter build apk — attempt $attempt"
             if flutter build apk --release ${{ inputs.split_per_abi == 'true' && '--split-per-abi' || '' }} --target-platform ${{ inputs.target_platform || 'android-arm64' }} \
-              --dart-define=API_BASE=${{ inputs.api_base || 'https://threemak.pythonanywhere.com' }} \
+              --dart-define=API_BASE=${{ inputs.api_base || 'https://mac3-v3.752atta.workers.dev' }} \
               --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }}; then
               echo "::endgroup::"
               exit 0
@@ -196,6 +196,35 @@ jobs:
           echo "certSha256=$CERT"
           [ "$CERT" = "$EXPECTED" ] || { echo "::error::${{ matrix.app }} signing certificate mismatch"; exit 1; }
           echo "OK: ${{ matrix.app }} signed with the release certificate (versionCode $VC)"
+
+      # خطوة إجبارية: الـAPI_BASE لازم يكون مدفون في الباينري نفسه.
+      # أي بناء بيرجع لسيرفر قديم بيفشل هنا ومابيتنشرش.
+      - name: Assert API base baked into libapp.so
+        run: |
+          set -e
+          EXPECT="${{ inputs.api_base || 'https://mac3-v3.752atta.workers.dev' }}"
+          APK="$(ls build/app/outputs/flutter-apk/*.apk | head -1)"
+          TMP="$(mktemp -d)"
+          unzip -o -q "$APK" 'lib/arm64-v8a/libapp.so' -d "$TMP"
+          SO="$TMP/lib/arm64-v8a/libapp.so"
+          python3 - "$SO" "$EXPECT" "${{ matrix.app }}" <<'PYEOF'
+          import sys
+          so, expect, app = sys.argv[1], sys.argv[2], sys.argv[3]
+          data = open(so, 'rb').read()
+          def hits(needle):
+              b = needle.encode()
+              return data.count(b) + data.count(needle.encode('utf-16-le'))
+          good = hits(expect)
+          bad = hits('threemak.pythonanywhere.com')
+          print(f"APP={app} EXPECT={expect} api_base_hits={good} pythonanywhere_hits={bad} libapp_bytes={len(data)}")
+          if bad:
+              print(f"::error::{app}: الباينري فيه threemak.pythonanywhere.com {bad} مرة — بناء قديم")
+              sys.exit(1)
+          if not good:
+              print(f"::error::{app}: الباينري مش فيه {expect} خالص")
+              sys.exit(1)
+          print(f"OK: {app} بيضرب على {expect}")
+          PYEOF
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

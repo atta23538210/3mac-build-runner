@@ -10,7 +10,7 @@ on:
       api_base:
         description: 'API_BASE baked into the web app'
         required: false
-        default: 'https://threemak.pythonanywhere.com'
+        default: 'https://mac3-v3.752atta.workers.dev'
 
 permissions:
   contents: read
@@ -50,10 +50,23 @@ jobs:
           set -e
           flutter build web --release \
             --base-href /web/${{ matrix.app }}/ \
-            --dart-define=API_BASE=${{ inputs.api_base || 'https://threemak.pythonanywhere.com' }}
+            --dart-define=API_BASE=${{ inputs.api_base || 'https://mac3-v3.752atta.workers.dev' }}
           echo "---- size ----"
           du -sh build/web
           find build/web -maxdepth 1 | head -20
+
+      # خطوة إجبارية: الـAPI_BASE لازم يكون جوه main.dart.js نفسه.
+      - name: Assert API base baked into main.dart.js
+        run: |
+          set -e
+          EXPECT="${{ inputs.api_base || 'https://mac3-v3.752atta.workers.dev' }}"
+          JS=build/web/main.dart.js
+          GOOD="$(grep -c -F "$EXPECT" "$JS" || true)"
+          BAD="$(grep -c -F 'threemak.pythonanywhere.com' "$JS" || true)"
+          echo "APP=${{ matrix.app }} EXPECT=$EXPECT api_base_hits=$GOOD pythonanywhere_hits=$BAD main_bytes=$(wc -c < "$JS")"
+          [ "$BAD" = "0" ] || { echo "::error::${{ matrix.app }}: main.dart.js فيه pythonanywhere $BAD مرة"; exit 1; }
+          [ "$GOOD" != "0" ] || { echo "::error::${{ matrix.app }}: main.dart.js مش فيه $EXPECT"; exit 1; }
+          echo "OK: ${{ matrix.app }} بيضرب على $EXPECT"
 
       - name: Pack
         run: |
