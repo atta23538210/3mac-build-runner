@@ -140,12 +140,19 @@ jobs:
           tail -8 android/app/build.gradle.kts
 
       # رقم النسخة الظاهر في التطبيق من نفس مصدر الحقيقة (pubspec) — مفيش رقم مكتوب بالإيد.
-      - name: Read version name from pubspec
+      - name: Read version name/code from pubspec and the source commit
         id: ver
         run: |
+          set -e
           V="$(sed -n 's/^version:[[:space:]]*\([^+]*\).*/\1/p' pubspec.yaml | head -1)"
+          C="$(sed -n 's/^version:[[:space:]]*+\([0-9]*\).*/\1/p' pubspec.yaml | head -1)"
+          SHA="$(git -C .. rev-parse HEAD | cut -c1-7)"
+          test -n "$C" || { echo "::error::pubspec has no build number (+N)"; exit 1; }
+          test -n "$SHA" || { echo "::error::cannot read source commit"; exit 1; }
           echo "version_name=$V" >> "$GITHUB_OUTPUT"
-          echo "APP_VERSION=$V"
+          echo "version_code=$C" >> "$GITHUB_OUTPUT"
+          echo "commit=$SHA" >> "$GITHUB_OUTPUT"
+          echo "APP_VERSION=$V APP_VERSION_CODE=$C APP_COMMIT=$SHA"
 
       # Maven Central بيرد 429 (Too Many Requests) على runners بتاعة GitHub من
       # وقت للتاني، فالبناء بيفشل من غير أي مشكلة في الكود. ٣ محاولات بمهلة.
@@ -156,7 +163,9 @@ jobs:
             echo "::group::flutter build apk — attempt $attempt"
             if flutter build apk --release ${{ inputs.split_per_abi == 'true' && '--split-per-abi' || '' }} --target-platform ${{ inputs.target_platform || 'android-arm64' }} \
               --dart-define=API_BASE=${{ inputs.api_base || 'https://mac3-v3.752atta.workers.dev' }} \
-              --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }}; then
+              --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }} \
+              --dart-define=APP_VERSION_CODE=${{ steps.ver.outputs.version_code }} \
+              --dart-define=APP_COMMIT=${{ steps.ver.outputs.commit }}; then
               echo "::endgroup::"
               exit 0
             fi
