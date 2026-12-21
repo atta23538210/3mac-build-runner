@@ -37,15 +37,42 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${ORDERLOG_ROOT_KEY:-}" ]; then
-            echo "::error::السر ORDERLOG_ROOT_KEY مش موجود في المستودع ده — ضيفه (Settings → Secrets → Actions) أو صلّح فاتورة المستودع الخاص."
+            echo "::error::السر ORDERLOG_ROOT_KEY مش موجود في المستودع ده — ضيفه (Settings → Secrets → Actions)."
             exit 1
           fi
           umask 077
-          printf '%s' "$ORDERLOG_ROOT_KEY" | sed 's/\\n/\n/g' > "$RUNNER_TEMP/root-key.pem"
-          chmod 600 "$RUNNER_TEMP/root-key.pem"
-          PUB=$(node -e 'const c=require("crypto"),fs=require("fs");const pem=fs.readFileSync(process.env.RUNNER_TEMP+"/root-key.pem","utf8");const k=c.createPrivateKey(pem);console.log(c.createPublicKey(k).export({type:"spki",format:"der"}).toString("base64url"))')
-          echo "ORDERLOG_ROOT_PUB=$PUB" >> "$GITHUB_ENV"
-          echo "ORDERLOG_ROOT_PUB (public only) = $PUB"
+          # السر ممكن يكون PEM (فيه BEGIN) أو 32 بايت خام base64 (44 حرف).
+          node - <<'JS'
+          const c = require('crypto'), fs = require('fs');
+          const raw = String(process.env.ORDERLOG_ROOT_KEY || '').trim().replace(/\\n/g, '\n');
+          const out = process.env.RUNNER_TEMP + '/root-key.pem';
+          let key;
+          if (raw.includes('BEGIN')) {
+            key = c.createPrivateKey(raw);
+            console.log('format: PEM');
+          } else {
+            const b = raw.replace(/-/g, '+').replace(/_/g, '/');
+            const buf = Buffer.from(b, 'base64');
+            if (buf.length !== 32) {
+              console.error('::error::raw key is ' + buf.length + ' bytes, expected 32');
+              process.exit(2);
+            }
+            const ecdh = c.createECDH('prime256v1');
+            ecdh.setPrivateKey(buf);
+            const pub = ecdh.getPublicKey(null, 'uncompressed');
+            key = c.createPrivateKey({ key: {
+              kty: 'EC', crv: 'P-256',
+              d: buf.toString('base64url'),
+              x: pub.subarray(1, 33).toString('base64url'),
+              y: pub.subarray(33, 65).toString('base64url'),
+            }, format: 'jwk' });
+            console.log('format: raw 32-byte base64');
+          }
+          fs.writeFileSync(out, key.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+          const spki = c.createPublicKey(key).export({ type: 'spki', format: 'der' }).toString('base64url');
+          fs.appendFileSync(process.env.GITHUB_ENV, 'ORDERLOG_ROOT_PUB=' + spki + '\n');
+          console.log('ORDERLOG_ROOT_PUB (public only) = ' + spki);
+          JS
 
       - name: توليد السجل للأربعة
         working-directory: src
