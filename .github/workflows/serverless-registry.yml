@@ -1,0 +1,87 @@
+name: serverless-registry
+# بيولّد سجل الفاعلين (registry.jsonl) للأربعة تطبيقات من مفتاح الجذر، وبيطبع
+# المفتاح العام بس. بيشتغل هنا لأن المستودع ده عام (دقايق Actions مجانية)؛
+# المستودع الخاص 3mac مش قادر يشغّل Actions حاليًا (مشكلة فاتورة عند المالك).
+# المفتاح الخاص بيتكتب في $RUNNER_TEMP وبينمسح في الآخر — عمره ما يدخل ملف في
+# المستودع ولا لوج.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'فرع atta23538210/3mac اللي فيه السكربتات'
+        required: false
+        default: 'muse/serverless'
+
+permissions:
+  contents: read
+
+jobs:
+  registry:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout private source (3mac)
+        uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.source_ref || 'muse/serverless' }}
+          path: src
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: مفتاح الجذر → ملف مؤقت + المفتاح العام بس
+        env:
+          ORDERLOG_ROOT_KEY: ${{ secrets.ORDERLOG_ROOT_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ORDERLOG_ROOT_KEY:-}" ]; then
+            echo "::error::السر ORDERLOG_ROOT_KEY مش موجود في المستودع ده — ضيفه (Settings → Secrets → Actions) أو صلّح فاتورة المستودع الخاص."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$ORDERLOG_ROOT_KEY" | sed 's/\\n/\n/g' > "$RUNNER_TEMP/root-key.pem"
+          chmod 600 "$RUNNER_TEMP/root-key.pem"
+          PUB=$(node -e 'const c=require("crypto"),fs=require("fs");const pem=fs.readFileSync(process.env.RUNNER_TEMP+"/root-key.pem","utf8");const k=c.createPrivateKey(pem);console.log(c.createPublicKey(k).export({type:"spki",format:"der"}).toString("base64url"))')
+          echo "ORDERLOG_ROOT_PUB=$PUB" >> "$GITHUB_ENV"
+          echo "ORDERLOG_ROOT_PUB (public only) = $PUB"
+
+      - name: توليد السجل للأربعة
+        working-directory: src
+        run: |
+          set -euo pipefail
+          actors=$(node -e 'const a=require("./integration/registry/actors.json");console.log(a.length)')
+          echo "actors في actors.json: $actors"
+          if [ "$actors" = "0" ]; then
+            echo "::warning::actors.json فاضي — المفتاح العام اتطبع فوق، لكن السجل مش هيتولّد لحد ما مفاتيح الأجهزة تتجمّع."
+            exit 0
+          fi
+          for app in customer partner driver admin; do
+            out="apps/$app/assets/serverless/registry.jsonl"
+            mkdir -p "apps/$app/assets/serverless"
+            node integration/registry/make-registry.mjs issue \
+              --root "$RUNNER_TEMP/root-key.pem" \
+              --actors integration/registry/actors.json \
+              --out "$out" --rate 1200:1500
+            lines=$(grep -c . "$out" || true)
+            bytes=$(stat -c%s "$out")
+            if [ "$lines" -lt 1 ] || [ "$bytes" -lt 100 ]; then
+              echo "::error::$out فاضي بعد التوليد"
+              exit 1
+            fi
+            echo "$app: $lines سطر، $bytes بايت"
+            node integration/registry/make-registry.mjs check --registry "$out" --root-pub "$ORDERLOG_ROOT_PUB" | tail -3
+          done
+
+      - name: رفع الملفات المولّدة
+        if: ${{ hashFiles('src/apps/*/assets/serverless/registry.jsonl') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: serverless-registry
+          path: src/apps/*/assets/serverless/registry.jsonl
+          if-no-files-found: warn
+
+      - name: مسح المفتاح المؤقت
+        if: always()
+        run: shred -u "$RUNNER_TEMP/root-key.pem" 2>/dev/null || rm -f "$RUNNER_TEMP/root-key.pem"
