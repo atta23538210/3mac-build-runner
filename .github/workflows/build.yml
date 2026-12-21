@@ -145,7 +145,7 @@ jobs:
         run: |
           set -e
           V="$(sed -n 's/^version:[[:space:]]*\([^+]*\).*/\1/p' pubspec.yaml | head -1)"
-          C="$(sed -n 's/^version:[[:space:]]*+\([0-9]*\).*/\1/p' pubspec.yaml | head -1)"
+          C="$(sed -n 's/^version:.*+\([0-9]*\).*/\1/p' pubspec.yaml | head -1)"
           SHA="$(git -C .. rev-parse HEAD | cut -c1-7)"
           test -n "$C" || { echo "::error::pubspec has no build number (+N)"; exit 1; }
           test -n "$SHA" || { echo "::error::cannot read source commit"; exit 1; }
