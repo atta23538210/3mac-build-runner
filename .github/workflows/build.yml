@@ -35,7 +35,7 @@ on:
   # البناء دلوقتي بـworkflow_dispatch بس (19 ديسمبر).
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   # 20 ديسمبر 2026 (قرار محمود): الفشل يمنع النشر — مفيش بناء ولا رفع لكوميت
@@ -249,3 +249,74 @@ jobs:
             src/apps/${{ matrix.app }}/build/app/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      # النشر + الإعلان: الريل بيتعمل هنا، وبعده manifest.json، وبعد ما نتأكد
+      # إن الرابط بيرد فعلًا بنعلن النسخة على السيرفر. الإعلان مش بيعتمد على
+      # GitHub من ناحية السيرفر خالص — السيرفر بيقرا الصف اللي بيكتبه الراوت.
+      - name: Publish release + announce
+        working-directory: src
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANNOUNCE_KEY: ${{ secrets.RELEASE_ANNOUNCE_KEY || secrets.BACKUP_KEY }}
+          ANNOUNCE_URL: https://mac3-v3.752atta.workers.dev/v1/release/announce
+          APP: ${{ matrix.app }}
+          API_BASE: ${{ inputs.api_base || 'https://mac3-v3.752atta.workers.dev' }}
+        run: |
+          set -euo pipefail
+          APK="$(ls apps/$APP/build/app/outputs/flutter-apk/*.apk | head -1)"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          CODE="$("$BT/aapt" dump badging "$APK" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)"
+          NAME="$("$BT/aapt" dump badging "$APK" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)"
+          SHA="$(sha256sum "$APK" | cut -d' ' -f1)"
+          SIZE="$(stat -c%s "$APK")"
+          TAG="apk-$APP-$CODE"
+          echo "app=$APP code=$CODE name=$NAME sha=$SHA size=$SIZE tag=$TAG"
+          cp "$APK" "/tmp/$APP-$CODE.apk"
+          python3 - "$APP" "$CODE" "$NAME" "$SHA" "$SIZE" > "/tmp/manifest-$APP.json" <<'PYEOF'
+          import json, sys
+          app, code, name, sha, size = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5])
+          print(json.dumps({"apps": {app: {"version_code": code, "version_name": name,
+            "file": f"{app}-{code}.apk", "sha256": sha, "size": size,
+            "notes": f"{app} {code}"}}}, ensure_ascii=False))
+          PYEOF
+          # الريل موجود؟ نضيف الملفات. مش موجود؟ ننشئه.
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "/tmp/$APP-$CODE.apk" "/tmp/manifest-$APP.json" -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "/tmp/$APP-$CODE.apk" "/tmp/manifest-$APP.json" \
+              -R "$GITHUB_REPOSITORY" --title "$APP $CODE" --notes "$APP $CODE" --prerelease
+          fi
+          DL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$APP-$CODE.apk"
+          # لازم الرابط يرد قبل ما نعلن.
+          ST=""
+          for i in $(seq 1 12); do
+            ST="$(curl -s -o /dev/null -w '%{http_code}' -L -r 0-100 "$DL" || true)"
+            if [ "$ST" = "200" ] || [ "$ST" = "206" ]; then break; fi
+            echo "الرابط لسه مش جاهز ($ST) — محاولة $i"; sleep 5
+          done
+          case "$ST" in
+            200|206) echo "الرابط شغال: $ST" ;;
+            *) echo "::error::رابط التحميل مش بيرد ($ST) — مش هنعلن نسخة مش موجودة"; exit 1 ;;
+          esac
+          if [ -z "${ANNOUNCE_KEY:-}" ]; then
+            echo "::warning::مفيش RELEASE_ANNOUNCE_KEY (أو BACKUP_KEY) في أسرار المستودع — النسخة اتنشرت بس مش هتتعلن تلقائيًا."
+            exit 0
+          fi
+          BODY="$(python3 - "$APP" "$CODE" "$NAME" "$DL" "$SHA" "$SIZE" <<'PYEOF'
+          import json, sys
+          app, code, name, url, sha, size = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6])
+          print(json.dumps({"app": app, "version_code": code, "version_name": name,
+            "url": url, "sha256": sha, "size": size, "notes": f"{app} {code}"}))
+          PYEOF
+          )"
+          RESP="$(curl -sS -X POST "$ANNOUNCE_URL" -H "content-type: application/json" \
+            -H "x-release-key: $ANNOUNCE_KEY" -d "$BODY" -w '\n%{http_code}')"
+          echo "$RESP"
+          LAST="$(printf '%s' "$RESP" | tail -1)"
+          [ "$LAST" = "200" ] || { echo "::error::الإعلان فشل (HTTP $LAST)"; exit 1; }
+          # نتأكد إن اللي بيعلنه السيرفر فعلًا هو النسخة دي.
+          sleep 2
+          GOT="$(curl -sS "$API_BASE/v1/app/latest?app=$APP&cb=$RANDOM" | python3 -c 'import json,sys; print(json.load(sys.stdin)["latest"]["version_code"])')"
+          echo "السيرفر بيعلن: $GOT"
+          [ "$GOT" = "$CODE" ] || { echo "::error::السيرفر لسه بيعلن $GOT مش $CODE"; exit 1; }
+          echo "OK: $APP $CODE معلنة على السيرفر"
