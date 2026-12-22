@@ -272,7 +272,8 @@ jobs:
           TAG="apk-$APP-$CODE"
           echo "app=$APP code=$CODE name=$NAME sha=$SHA size=$SIZE tag=$TAG"
           cp "$APK" "/tmp/$APP-$CODE.apk"
-          python3 - "$APP" "$CODE" "$NAME" "$SHA" "$SIZE" > "/tmp/manifest-$APP.json" <<'PYEOF'
+          mkdir -p "/tmp/mf-$APP"
+          python3 - "$APP" "$CODE" "$NAME" "$SHA" "$SIZE" > "/tmp/mf-$APP/manifest.json" <<'PYEOF'
           import json, sys
           app, code, name, sha, size = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5])
           print(json.dumps({"apps": {app: {"version_code": code, "version_name": name,
@@ -281,9 +282,9 @@ jobs:
           PYEOF
           # الريل موجود؟ نضيف الملفات. مش موجود؟ ننشئه.
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "/tmp/$APP-$CODE.apk" "/tmp/manifest-$APP.json" -R "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" "/tmp/$APP-$CODE.apk" "/tmp/mf-$APP/manifest.json" -R "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" "/tmp/$APP-$CODE.apk" "/tmp/manifest-$APP.json" \
+            gh release create "$TAG" "/tmp/$APP-$CODE.apk" "/tmp/mf-$APP/manifest.json" \
               -R "$GITHUB_REPOSITORY" --title "$APP $CODE" --notes "$APP $CODE" --prerelease
           fi
           DL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$APP-$CODE.apk"
