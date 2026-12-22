@@ -190,6 +190,33 @@ jobs:
           const sig = crypto.sign('sha256', canon(body), { key, dsaEncoding: 'der' }).toString('base64url');
           process.stdout.write(JSON.stringify({ seq, events, head: { ...body, id, sig } }));
           JSEOF
+          # مفيش فاعل جديد؟ مفيش رفع: نفس مجموعة (actor=key) = السجل زي ما هو.
+          # قبل كده كل دورة كانت بترفع seq جديد بنفس الأحداث (5 في ساعة).
+          curl -sS "$RELAY/v1/orderlog/registry" -o /tmp/live-reg.json || true
+          node -e '
+          const fs = require("fs");
+          const set = (evs) => {
+            const m = {};
+            for (const e of evs) {
+              if (String(e.type) !== "ACTOR_CERT") continue;
+              const c = e.payload && e.payload.cert;
+              if (!c) continue;
+              m[String(c.actor)] = String(c.key);
+            }
+            return Object.keys(m).sort().map((k) => k + "=" + m[k]).join(",");
+          };
+          let live = [];
+          try { live = JSON.parse(fs.readFileSync("/tmp/live-reg.json", "utf8")).events || []; } catch {}
+          const body = JSON.parse(fs.readFileSync("/tmp/registry-body.json", "utf8"));
+          const a = set(live), b = set(body.events || []);
+          console.log("live actors: " + (a || "(فاضي)"));
+          console.log("new  actors: " + (b || "(فاضي)"));
+          fs.writeFileSync("/tmp/reg-same", a !== "" && a === b ? "1" : "0");
+          '
+          if [ "$(cat /tmp/reg-same)" = "1" ]; then
+            echo "مجموعة الفاعلين ما اتغيرتش — مفيش رفع، seq بيفضل ${PREV:-0}."
+            exit 0
+          fi
           echo "حجم الجسم: $(stat -c%s /tmp/registry-body.json) بايت · seq=$SEQ"
           code="$(curl -sS -o /tmp/reg-resp.json -w '%{http_code}' -X POST "$RELAY/v1/orderlog/registry" \
             -H "content-type: application/json" -H "x-backup-key: $BACKUP_KEY" \
