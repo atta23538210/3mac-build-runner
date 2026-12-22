@@ -11,6 +11,10 @@ on:
         description: 'فرع atta23538210/3mac اللي فيه السكربتات'
         required: false
         default: 'muse/serverless'
+  # كل ٥ دقايق: أي جهاز سجّل مفتاحه بيبقى فاعل في أقل من ٥ دقايق، من غير
+  # أي تدخل بشري ومن غير بناء جديد.
+  schedule:
+    - cron: '*/5 * * * *'
 
 permissions:
   contents: read
@@ -30,6 +34,43 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
+
+      - name: مفاتيح الأجهزة من الناقل (أو actors.json من الفرع)
+        working-directory: src
+        env:
+          BACKUP_KEY: ${{ secrets.ORDERLOG_BACKUP_KEY }}
+          RELAY: https://mac3-v3.752atta.workers.dev
+        run: |
+          set -uo pipefail
+          if [ -z "${BACKUP_KEY:-}" ]; then
+            echo "::warning::مفيش ORDERLOG_BACKUP_KEY — هستخدم actors.json الموجود في الفرع."
+            exit 0
+          fi
+          code="$(curl -sS -o /tmp/keys.json -w '%{http_code}' -H "x-backup-key: $BACKUP_KEY" "$RELAY/v1/orderlog/keys" || true)"
+          echo "GET /v1/orderlog/keys → $code"
+          if [ "$code" != "200" ]; then
+            echo "::warning::مش قادر أجيب المفاتيح من الناقل ($code) — هستخدم actors.json الموجود في الفرع."
+            exit 0
+          fi
+          count="$(node -e 'const j=require("/tmp/keys.json");console.log((j.actors||[]).length)')"
+          echo "مفاتيح على الناقل: $count"
+          if [ "$count" = "0" ]; then
+            echo "::warning::مفيش مفاتيح مسجّلة — هستخدم actors.json الموجود في الفرع."
+            exit 0
+          fi
+          node integration/registry/from-export.mjs /tmp/keys.json integration/registry/actors.json
+          # تراكمي: الفاعلين اللي كانوا في الفرع ومش على الناقل مايتشالوش فجأة.
+          if git show HEAD:integration/registry/actors.json >/tmp/old.json 2>/dev/null; then
+            node -e '
+            const fs=require("fs");
+            const old=JSON.parse(fs.readFileSync("/tmp/old.json","utf8"));
+            const cur=JSON.parse(fs.readFileSync("integration/registry/actors.json","utf8"));
+            const by=new Map(cur.map(a=>[a.actor,a]));
+            for(const a of old) if(!by.has(a.actor)) by.set(a.actor,a);
+            fs.writeFileSync("integration/registry/actors.json", JSON.stringify([...by.values()].sort((x,y)=>x.actor.localeCompare(y.actor)),null,2)+"\n");
+            console.log("actors بعد الدمج:", by.size);
+            '
+          fi
 
       - name: مفتاح الجذر → ملف مؤقت + المفتاح العام بس
         env:
@@ -100,6 +141,61 @@ jobs:
             echo "$app: $lines سطر، $bytes بايت"
             node integration/registry/make-registry.mjs check --registry "$out" --root-pub "$ORDERLOG_ROOT_PUB" | tail -3
           done
+
+      - name: رفع السجل الموقّع للناقل (تحذير بس لو فشل)
+        working-directory: src
+        env:
+          BACKUP_KEY: ${{ secrets.ORDERLOG_BACKUP_KEY }}
+          RELAY: https://mac3-v3.752atta.workers.dev
+          ROOT_PUB: ${{ env.ORDERLOG_ROOT_PUB }}
+        run: |
+          set -uo pipefail
+          if [ -z "${BACKUP_KEY:-}" ]; then
+            echo "::warning::مفيش ORDERLOG_BACKUP_KEY — السجل اتولّد بس ماترفعش للناقل."
+            exit 0
+          fi
+          REG="apps/customer/assets/serverless/registry.jsonl"
+          if [ ! -s "$REG" ]; then
+            echo "::warning::مفيش registry.jsonl — مفيش حاجة ترفع."
+            exit 0
+          fi
+          PREV="$(curl -sS -H "x-backup-key: $BACKUP_KEY" "$RELAY/v1/orderlog/registry" \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const j=JSON.parse(s);console.log(Number(j.seq)||0)}catch{console.log(0)}})')"
+          echo "seq السابق على الناقل: ${PREV:-0}"
+          SEQ=$(( ${PREV:-0} + 1 ))
+          node - "$REG" "$SEQ" "$RUNNER_TEMP/root-key.pem" > /tmp/registry-body.json <<'JSEOF'
+          const fs = require('fs'), crypto = require('crypto');
+          const [regPath, seqArg, keyPath] = process.argv.slice(2);
+          const seq = Number(seqArg);
+          const events = fs.readFileSync(regPath, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+          const key = crypto.createPrivateKey(fs.readFileSync(keyPath, 'utf8'));
+          const pub = crypto.createPublicKey(key).export({ type: 'spki', format: 'der' }).toString('base64url');
+          const keyId = 'k_' + crypto.createHash('sha256').update(Buffer.from(pub, 'base64url')).digest('hex').slice(0, 16);
+          const norm = (v) => {
+            if (v === null || v === undefined) return null;
+            if (typeof v === 'string' || typeof v === 'boolean' || typeof v === 'number') return v;
+            if (Array.isArray(v)) return v.map(norm);
+            const o = {}; for (const k of Object.keys(v).sort()) o[k] = norm(v[k]); return o;
+          };
+          const canon = (v) => Buffer.from(JSON.stringify(norm(v)), 'utf8');
+          const sha = (b) => crypto.createHash('sha256').update(Buffer.from(b)).digest('hex');
+          const setHash = 'sha256:' + sha(Buffer.from(events.map((e) => e.id).join('\n'), 'utf8'));
+          const body = { v: 1, type: 'REGISTRY_HEAD', order: 'registry', seq, setHash,
+            at: new Date().toISOString(), key: keyId, actor: 'root', role: 'admin' };
+          const id = 'sha256:' + sha(canon(body));
+          const sig = crypto.sign('sha256', canon(body), { key, dsaEncoding: 'der' }).toString('base64url');
+          process.stdout.write(JSON.stringify({ seq, events, head: { ...body, id, sig } }));
+          JSEOF
+          echo "حجم الجسم: $(stat -c%s /tmp/registry-body.json) بايت · seq=$SEQ"
+          code="$(curl -sS -o /tmp/reg-resp.json -w '%{http_code}' -X POST "$RELAY/v1/orderlog/registry" \
+            -H "content-type: application/json" -H "x-backup-key: $BACKUP_KEY" \
+            --data-binary @/tmp/registry-body.json || true)"
+          echo "POST /v1/orderlog/registry → $code"; head -c 300 /tmp/reg-resp.json || true
+          if [ "$code" != "200" ]; then
+            echo "::warning::رفع السجل فشل ($code) — التطبيقات هتفضل على السجل القديم."
+            exit 0
+          fi
+          echo "OK: السجل الموقّع اتحدّث على الناقل (seq=$SEQ)"
 
       - name: رفع الملفات المولّدة
         if: ${{ hashFiles('src/apps/*/assets/serverless/registry.jsonl') != '' }}
