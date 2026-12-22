@@ -15,6 +15,10 @@ on:
   # أي تدخل بشري ومن غير بناء جديد.
   schedule:
     - cron: '*/5 * * * *'
+  # الناقل بيبعت التريجر ده لحظة ما جهاز يسجّل مفتاحه، فالسجل بيتولّد في ثواني
+  # بدل ما نستنى الجدولة (اللي GitHub بيأخرها أحيانًا).
+  repository_dispatch:
+    types: [registry-refresh]
 
 permissions:
   contents: read
