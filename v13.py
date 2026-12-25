@@ -130,6 +130,7 @@ reader scans only new chunks (no quadratic byte-drip CPU).
 """
 import base64
 import bisect
+import copy
 import contextlib
 import errno
 try:
@@ -149,6 +150,7 @@ import secrets
 import socket
 import threading
 import time
+import unicodedata
 import weakref
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -2239,6 +2241,24 @@ def _is_str(v, lo=1, hi=128):
     return True
 
 
+_BIDI_CONTROLS = frozenset(
+    "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069\ufeff")
+
+
+def _has_visible_text(v):
+    """True iff a string carries at least one visible base character.
+    Whitespace (incl. NBSP), zero-width/format and control characters
+    alone are not an address/region/item name: candidate3 rejected the
+    empty address but still accepted ' ', NBSP and ZWSP (attack E20)."""
+    return type(v) is str and any(
+        unicodedata.category(ch)[0] in "LNPS" for ch in v)
+
+
+def _has_bidi_control(v):
+    return type(v) is str and any(ch in _BIDI_CONTROLS for ch in v)
+
+
 def _is_hex(v, n):
     return isinstance(v, str) and len(v) == n and bool(_HEX.match(v))
 
@@ -2567,8 +2587,18 @@ def _strict_json(raw: bytes):
         if value in (float("inf"), float("-inf")):
             raise ValueError("non-finite number")
         return value
+    # candidate4 (attack E4): wire/state JSON is UTF-8 only.  Passing
+    # bytes to json.loads lets it sniff UTF-16/32 and strip BOMs -- a
+    # parser differential in a function named strict.  Decode UTF-8
+    # explicitly (BOM, overlong and invalid sequences all fail here).
     try:
-        return json.loads(raw, object_pairs_hook=no_dupes,
+        text = bytes(raw).decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("json is not utf-8")
+    if text.startswith("\ufeff"):
+        raise ValueError("json bom refused")
+    try:
+        return json.loads(text, object_pairs_hook=no_dupes,
                           parse_float=finite_float,
                           parse_constant=lambda c: (_ for _ in ()).throw(
                               ValueError("bad constant")))
@@ -2742,6 +2772,24 @@ def _read_bounded(path, limit):
 # for that case restore also probes the state-file flock (below).
 _LIVE_PHONE_LOCK = threading.Lock()
 _LIVE_PHONES = {}          # realpath(durable path) -> WeakSet[Phone]
+# candidate4 (attack E16): one in-process save lock per state path.
+# Two live instances on one path (twin flows are a supported shape)
+# must serialize their durable writes; the second then merges the
+# first's landed state instead of overwriting it from a stale view
+# (which produced same-generation tombstone conflicts + a corrupt
+# final state, executed 0/2).
+_STATE_SAVE_LOCKS = {}
+_STATE_SAVE_LOCKS_GUARD = threading.Lock()
+
+
+def _state_save_lock(path):
+    key = os.path.realpath(path)
+    with _STATE_SAVE_LOCKS_GUARD:
+        lock = _STATE_SAVE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _STATE_SAVE_LOCKS[key] = lock
+        return lock
 
 
 def _live_phone_paths(phone):
@@ -3965,7 +4013,11 @@ def _beacon_shape_ok(b, addr_mode="simulation", paired_hosts=()):
         if b["type"] != "beacon" or not _proto_ok(b["proto"]) \
                 or b["role"] not in ROLES:
             return False
-        if not _is_str(b["label"], 1, 64) or not _is_str(b["region"], 1, 64):
+        if not _is_str(b["label"], 1, 64) or not _is_str(b["region"], 1, 64) \
+                or not _has_visible_text(b["label"]) \
+                or not _has_visible_text(b["region"]) \
+                or _has_bidi_control(b["label"]) \
+                or _has_bidi_control(b["region"]):
             return False
         if not _valid_addr(b["addr"], min_port=1024,
                            addr_mode=addr_mode,
@@ -4036,7 +4088,9 @@ def make_beacon(phone, region, ttl=3600):
     server = getattr(phone, "server", None)
     if server is not None and not getattr(server, "alive", False):
         raise Down("phone stopped")
-    if not _is_str(region, 1, 64) or not _is_int(ttl, 1, BEACON_MAX_TTL):
+    if not _is_str(region, 1, 64) or not _has_visible_text(region) \
+            or _has_bidi_control(region) \
+            or not _is_int(ttl, 1, BEACON_MAX_TTL):
         raise ValueError("bad beacon params")
     # Reserve AND persist the sequence under the same state-file lock
     # before signing/returning.  Issuing first and saving best-effort
@@ -5870,7 +5924,9 @@ class MeetingPoint:
                     return {"error": "state save failed"}
             return {"ok": True, "proto": PROTOCOL_VERSION}
         if cmd == "lookup" and set(msg) == {"cmd", "proto", "region"}:
-            if not _is_str(msg["region"], 1, 64):
+            if not _is_str(msg["region"], 1, 64) \
+                    or not _has_visible_text(msg["region"]) \
+                    or _has_bidi_control(msg["region"]):
                 return {"error": "bad region"}
             with self._lock:
                 if not self.server.alive:
@@ -5981,18 +6037,37 @@ def _parse_tombstone_raw(raw, key, allow_legacy=False):
     if len(slots) > 2 and any(
             chunk.strip(b"\x00 \t\r\n") for chunk in slots[2:]):
         return closed
-    valid, hint = [], None
+    valid, hint, structured_foreign = [], None, False
     for idx, chunk in enumerate(slots[:2]):
         text = chunk.strip(b"\x00 \t\r\n").decode("utf-8", "replace")
         if not text:
             continue
         fields = text.split()
+        # candidate4 (attack E2): a COMPLETE record whose MAC does not
+        # verify under this key is a foreign/forged tombstone, not a
+        # crash-torn hint.  candidate3 took its generation as a hint
+        # and, the hash being empty, let a gen1 state roll back clean
+        # beside another phone's .lock.  Only genuinely torn bytes
+        # (no complete record shape) may still hint, preserving the
+        # torn-slot recovery the dual-slot design exists for.
+        _structured = (
+            len(fields) == 6 and fields[0].isascii()
+            and fields[0].isdigit() and len(fields[0]) <= 16
+            and _is_hex(fields[1], 64) and fields[2] in ("0", "1")
+            and fields[3].isascii() and fields[3].isdigit()
+            and len(fields[3]) <= 16 and fields[4] in ("0", "1")
+            and _is_hex(fields[5], 64)) or (
+            len(fields) == 2 and fields[0].isascii()
+            and fields[0].isdigit() and len(fields[0]) <= 16
+            and _is_hex(fields[1], 64) and not allow_legacy)
         if fields and fields[0].isascii() and fields[0].isdigit() \
-                and len(fields[0]) <= 16:
+                and len(fields[0]) <= 16 and not _structured:
             hint = int(fields[0])
         try:
             if len(fields) == 2:
                 if not allow_legacy:
+                    if _structured:
+                        structured_foreign = True
                     continue   # unsigned legacy record: migration only
                 gen, digest = int(fields[0]), fields[1]
                 if not _is_int(gen, 0, 2 ** 53) \
@@ -6013,6 +6088,8 @@ def _parse_tombstone_raw(raw, key, allow_legacy=False):
                             fields[5], _tombstone_mac(
                                 key, gen, digest, seen, max_seen,
                                 outbox)):
+                    if _structured:
+                        structured_foreign = True
                     continue
                 # v13.26-fix (D11b): the max_seen bound used to be
                 # now_s() + CLOCK_SKEW.  A tombstone slot written
@@ -6033,6 +6110,8 @@ def _parse_tombstone_raw(raw, key, allow_legacy=False):
         except (ValueError, OverflowError):
             continue
     if not valid:
+        if structured_foreign:
+            return closed   # foreign/forged record: fail closed (E2)
         # Only torn/garbage bytes remain.  A readable generation
         # hint lets the loader accept exactly that generation with
         # a verified state MAC (crash during a legacy tombstone
@@ -7949,6 +8028,152 @@ class Phone:
                              "ts", 0))
             self._pinned_revisions.pop(oldest)
 
+    def _merge_latest_durable_before_save(self):
+        """candidate4 (attack E16): if the durable file moved since
+        this instance last validated it (a twin instance on the same
+        state_path saved first), reload the landed state and UNION
+        this instance's unsaved durable records into it before
+        saving.  Loaded (newer-generation) records win conflicts;
+        monotonic evidence (executed/consumed/seen) merges by max.
+        A rolled-back/corrupt landed file fails closed via
+        _load_state, exactly as a refresh would."""
+        if not self.state_path or self._state_corrupt:
+            return
+        if not os.path.lexists(self.state_path):
+            return
+        try:
+            landed_hash = sha256_hex(_read_bounded(
+                self.state_path, MAX_STATE_BYTES))
+        except _EXPECTED_ERRORS:
+            return   # inner save/load paths fail closed on it
+        if landed_hash == self._state_hash:
+            return
+        local = {
+            "stored": copy.deepcopy(self.stored),
+            "accepted": copy.deepcopy(self.accepted),
+            "executed": dict(self._executed),
+            "executed_pending": list(self._executed_pending),
+            "consumed": dict(self._consumed_quotes),
+            "orders": copy.deepcopy(self.orders_received),
+            "orders_customer": list(self._orders_customer),
+            "revisions": copy.deepcopy(self.client_revisions),
+            "pinned": copy.deepcopy(self._pinned_revisions),
+            "confirmed": copy.deepcopy(self._confirmed_markers),
+            "seen_fetch": dict(self._seen_fetch),
+            "seen_proof": dict(self._seen_proof),
+            "seen_fetch_q": dict(self._seen_fetch_quarantined),
+            "seen_proof_q": dict(self._seen_proof_quarantined),
+            "beacon_seq": self._beacon_seq,
+            "max_seen": self._max_seen_ts,
+            "device_id": self._device_id,
+            "quar_persisted": self._quar_persisted,
+        }
+        self._load_state()
+        if self._state_corrupt:
+            raise OSError("corrupt state: refusing to overwrite")
+
+        def union_loaded_wins(loaded, mine, cap=None):
+            merged = dict(mine)
+            merged.update(loaded)
+            if cap is not None and len(merged) > cap:
+                kept = dict(loaded)
+                for k, v in mine.items():
+                    if len(kept) >= cap:
+                        break
+                    kept.setdefault(k, v)
+                return kept
+            return merged
+
+        def union_max(loaded, mine, cap=None):
+            merged = dict(mine)
+            for k, v in loaded.items():
+                if k not in merged or merged[k] < v:
+                    merged[k] = v
+            if cap is not None and len(merged) > cap:
+                merged = dict(sorted(
+                    merged.items(), key=lambda kv: kv[1],
+                    reverse=True)[:cap])
+            return merged
+
+        self.stored = union_loaded_wins(
+            self.stored, local["stored"], MAX_STORED)
+        self.accepted = union_loaded_wins(
+            self.accepted, local["accepted"], MAX_ACCEPTED)
+        self.client_revisions = union_loaded_wins(
+            self.client_revisions, local["revisions"])
+        self._pinned_revisions = union_loaded_wins(
+            self._pinned_revisions, local["pinned"])
+        self._confirmed_markers = union_loaded_wins(
+            self._confirmed_markers, local["confirmed"],
+            MAX_CONFIRMED_CACHE)
+        self._consumed_quotes = union_max(
+            self._consumed_quotes, local["consumed"])
+        self._seen_fetch = union_max(
+            self._seen_fetch, local["seen_fetch"],
+            _MAX_SEEN_FETCH_HARD)
+        self._seen_proof = union_max(
+            self._seen_proof, local["seen_proof"],
+            _MAX_SEEN_PROOF_HARD)
+        self._seen_fetch_quarantined = union_max(
+            self._seen_fetch_quarantined, local["seen_fetch_q"],
+            _MAX_SEEN_FETCH_HARD)
+        self._seen_proof_quarantined = union_max(
+            self._seen_proof_quarantined, local["seen_proof_q"],
+            _MAX_SEEN_PROOF_HARD)
+        loaded_executed = dict(self._executed)
+        self._executed = union_max(loaded_executed,
+                                   local["executed"])
+        pending = list(self._executed_pending)
+        pending_digests = {d for d, _t in pending}
+        for digest, ts in local["executed_pending"]:
+            if digest not in pending_digests and (
+                    digest not in loaded_executed
+                    or loaded_executed[digest] != ts):
+                pending.append((digest, ts))
+                pending_digests.add(digest)
+        for digest, ts in local["executed"].items():
+            if digest not in loaded_executed \
+                    and digest not in pending_digests:
+                pending.append((digest, ts))
+                pending_digests.add(digest)
+        self._executed_pending = pending
+        # Orders: append local orders the landed file does not hold
+        # (multiset difference), keeping customer alignment.
+        def order_key(order):
+            try:
+                return canonical(order)
+            except _EXPECTED_ERRORS:
+                return repr(order).encode()
+        landed_counts = {}
+        for order in self.orders_received:
+            k = order_key(order)
+            landed_counts[k] = landed_counts.get(k, 0) + 1
+        extra_orders, extra_customers = [], []
+        for i, order in enumerate(local["orders"]):
+            k = order_key(order)
+            if landed_counts.get(k, 0):
+                landed_counts[k] -= 1
+            else:
+                extra_orders.append(order)
+                extra_customers.append(
+                    local["orders_customer"][i]
+                    if i < len(local["orders_customer"]) else "")
+        if extra_orders:
+            room = MAX_ORDERS_RETAINED - len(self.orders_received)
+            if room > 0:
+                self.orders_received = (
+                    self.orders_received + extra_orders[:room])
+                self._orders_customer = (
+                    self._orders_customer + extra_customers[:room])
+        self._beacon_seq = max(self._beacon_seq,
+                               local["beacon_seq"])
+        self._max_seen_ts = max(self._max_seen_ts,
+                                local["max_seen"])
+        if self._device_id is None:
+            self._device_id = local["device_id"]
+        self._quar_persisted = bool(
+            self._quar_persisted or local["quar_persisted"])
+
     def _save_state(self):
         # v13.22-fixD (L9): track in-flight durable writes so
         # stop() can wait for them (bounded, same 5s bound as the
@@ -7961,7 +8186,8 @@ class Phone:
         with self._saves_cv:
             self._save_threads.add(me)
         try:
-            self._save_state_inner()
+            with _state_save_lock(self.state_path):
+                self._save_state_inner()
         finally:
             with self._saves_cv:
                 self._save_threads.discard(me)
@@ -8220,6 +8446,7 @@ class Phone:
             # never overwrite corrupt state: it may hold the only
             # dedupe/stored evidence; an operator must repair it
             raise OSError("corrupt state: refusing to overwrite")
+        self._merge_latest_durable_before_save()
         if self._device_id is None:
             # v13.22-fix-E1 (L6): first save mints the lineage id.
             self._device_id = secrets.token_hex(16)
@@ -11459,7 +11686,9 @@ class Phone:
     def discover(self, points, region):
         if not self.server.alive:
             raise Down("phone stopped")
-        if not _is_str(region, 1, 64) or not isinstance(points, (list, tuple)) \
+        if not _is_str(region, 1, 64) or not _has_visible_text(region) \
+                or _has_bidi_control(region) \
+                or not isinstance(points, (list, tuple)) \
                 or len(points) > 16:
             raise ValueError("bad discover params")
         points = self._dedupe_points(list(points), self._paired_hosts)
@@ -11890,7 +12119,9 @@ class Phone:
             # delivery address (see the v13.22-fix-A report: seven
             # old tests did exactly that and need address=...).
             raise ValueError("quote address required")
-        if not _is_str(address, 1, 512):
+        if not _is_str(address, 1, 512) \
+                or not _has_visible_text(address) \
+                or _has_bidi_control(address):
             raise ValueError("bad quote address")
         total = subtotal + delivery_fee_piasters \
             + service_fee_piasters - discount_piasters
@@ -14656,7 +14887,15 @@ def _items_subtotal(items):
                 or not _is_int(item.get("price_piasters"), 0,
                                MAX_ITEM_PRICE_PIASTERS):
             return None
-        if prices.setdefault(item["name"],
+        # candidate4 (attack E18): compare names in NFC, so the
+        # composed and decomposed spellings of one visible name
+        # cannot carry two prices; bidi controls / invisible-only
+        # names are display forgery, refused outright.
+        if not _has_visible_text(item["name"]) \
+                or _has_bidi_control(item["name"]):
+            return None
+        _name_key = unicodedata.normalize("NFC", item["name"])
+        if prices.setdefault(_name_key,
                              item["price_piasters"]) \
                 != item["price_piasters"]:
             return None
@@ -14708,6 +14947,9 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                 or quote.get("items") != order.get("items") \
                 or ("address" in quote and (
                     not _is_str(quote["address"], 1, 512)
+                    or (not allow_legacy and (
+                        not _has_visible_text(quote["address"])
+                        or _has_bidi_control(quote["address"])))
                     or order.get("address") != quote["address"])):
             return False
         pub_from_b64(quote["restaurant_pub"])
@@ -14822,7 +15064,12 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
                     item["price_piasters"] < 1
                     for item in order["items"])):
                 return False
-        if "address" in order and not _is_str(order["address"], 0 if allow_legacy else 1, 512):
+        if "address" in order and (
+                not _is_str(order["address"],
+                            0 if allow_legacy else 1, 512)
+                or (not allow_legacy and (
+                    not _has_visible_text(order["address"])
+                    or _has_bidi_control(order["address"])))):
             return False
         if "client_request_id" in order \
                 and not _is_str(order["client_request_id"], 1, 64):
