@@ -12520,11 +12520,9 @@ class Phone:
 
     def _confirm(self, prepared, order):
         if not isinstance(prepared, dict) or prepared.get("state") != "PREPARED":
-            state = prepared.get("state", "DRAFT") if isinstance(prepared, dict) else "DRAFT"
-            if state not in ("DRAFT", "PREPARED", "CONFIRMED_LOCAL",
-                             "ACCEPTED"):
-                state = "DRAFT"
-            return {"state": state, "reason": "not prepared"}
+            # Never echo a caller-supplied state: a flipped
+            # CONFIRMED_LOCAL/ACCEPTED prepared dict is not a record.
+            return {"state": "DRAFT", "reason": "not prepared"}
         if not _valid_order(
                 order,
                 restaurant_pub=prepared.get("restaurant_pub")
@@ -14824,7 +14822,7 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
                     item["price_piasters"] < 1
                     for item in order["items"])):
                 return False
-        if "address" in order and not _is_str(order["address"], 0, 512):
+        if "address" in order and not _is_str(order["address"], 0 if allow_legacy else 1, 512):
             return False
         if "client_request_id" in order \
                 and not _is_str(order["client_request_id"], 1, 64):

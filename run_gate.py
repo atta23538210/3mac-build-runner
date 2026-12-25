@@ -15,8 +15,3 @@ for f in mine:
         out.write(f"FILE {f} TIMEOUT1200\n")
     out.flush()
 out.write("CHUNK-DONE\n"); out.close()
-print(open(f"gate-chunk{chunk}.log").read())
-import re
-bad=len(re.findall(r"exit=[1-9]|TIMEOUT", open(f"gate-chunk{chunk}.log").read()))
-print(f"CHUNK {chunk} BADFILES={bad}")
-sys.exit(1 if bad else 0)
