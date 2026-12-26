@@ -2575,7 +2575,16 @@ def _region_key(v):
                  "\u0627\u0644\u0648\u0633\u0637"}
     words = [w[2:] if w in _al_strip else w
              for w in key.split()]
-    return " ".join(words)
+    # candidate15 (attack R14): compass compound spacing
+    # is not a second discovery key (شمال شرق/شمالشرق,
+    # جنوب غرب/جنوبغرب are one region reading).
+    key = " ".join(words)
+    for _a, _b in (("شمال شرق", "شمالشرق"),
+                   ("جنوب شرق", "جنوبشرق"),
+                   ("شمال غرب", "شمالغرب"),
+                   ("جنوب غرب", "جنوبغرب")):
+        key = key.replace(_a, _b)
+    return key
 
 
 def _canonical_text_ok(v):
@@ -2670,6 +2679,53 @@ def _address_ok(v):
                               "near", "beside", "behind",
                               "opposite"):
         return False
+    # candidate15 (attacks R08-R11): one canonical fee
+    # address spelling.  Generic nouns appear in one
+    # fixed order (مدينه < منطقه < حي < ميدان < شارع <
+    # عماره/منزل/بيت < دور < شقه), so a permuted address
+    # (دور 3 عماره 5 for عماره 5 دور 3) is refused;
+    # cardinal number words (عماره خمسه/تلاته) and Roman
+    # numerals (عماره V/دور III) are refused like the
+    # ordinal words above -- the canonical spelling is
+    # numeric; a repeated token (شارع شارع 10) is refused.
+    if any(_words[_i] == _words[_i + 1]
+           for _i in range(len(_words) - 1)):
+        return False
+    _cardinals = {
+        "صفر", "واحد", "واحده", "اتنين", "اثنين",
+        "اثنان", "تلاته", "ثلاثه", "ثلاث", "اربعه",
+        "اربع", "خمسه", "خمس", "سته", "ست", "سبعه",
+        "سبع", "تمانيه", "ثمانيه", "ثماني", "تسعه",
+        "تسع", "عشره", "عشر", "حداشر", "اتناشر",
+        "تلتاشر", "اربعتاشر", "خمستاشر", "ستاشر",
+        "سبعتاشر", "تمنتاشر", "تسعتاشر", "عشرين",
+        "تلاتين", "ثلاثين", "اربعين", "خمسين",
+        "ستين", "سبعين", "تمانين", "ثمانين",
+        "تسعين", "مائه", "مايه", "ميه", "الف",
+        "one", "two", "three", "four", "five", "six",
+        "seven", "eight", "nine", "ten", "eleven",
+        "twelve", "thirteen", "fourteen", "fifteen",
+        "sixteen", "seventeen", "eighteen", "nineteen",
+        "twenty", "thirty", "forty", "fifty", "sixty",
+        "seventy", "eighty", "ninety", "hundred",
+        "thousand"}
+    if any(w.lower() in _cardinals for w in _words):
+        return False
+    if any(re.fullmatch(r"[IVXLCDM]{1,15}", w)
+           for w in _words):
+        return False
+    _rank = {"مدينه": 0, "city": 0, "منطقه": 1,
+             "district": 1, "حي": 2, "قريه": 2,
+             "ميدان": 3, "square": 3, "شارع": 4,
+             "street": 4, "عماره": 5, "منزل": 5,
+             "بيت": 5, "building": 5, "house": 5,
+             "home": 5, "دور": 6, "floor": 6,
+             "شقه": 7, "apartment": 7, "flat": 7}
+    _ranks = [_rank[w.lower()] for w in _words
+              if w.lower() in _rank]
+    if any(_ranks[_i] >= _ranks[_i + 1]
+           for _i in range(len(_ranks) - 1)):
+        return False
     if re.search(r"(?<!\d)0\d", v):
         return False
     for _i, ch in enumerate(v):
@@ -2739,6 +2795,16 @@ def _region_ok(v):
     # the compact form (hyphens/spaces removed) against
     # the alias family instead of enumerating spellings;
     # the canonical beni-suef / \u0627\u0644\u0634\u0631\u0642 stay.
+    # candidate15 (attack R13): administrative affixes
+    # around a region (محافظه بني سويف/منطقه الشرق/
+    # beni-suef city/governorate) mint extra discovery
+    # keys for the same place -- refused; the bare
+    # canonical region spelling only.
+    if any(w in ("محافظه", "منطقه", "مدينه", "مركز",
+                 "city", "governorate", "district",
+                 "province", "county")
+           for w in v.replace("-", " ").split()):
+        return False
     _compact = v.replace("-", "").replace(" ", "")
     if v != "beni-suef" and _compact in (
             "benisuef", "banisuef", "benisweif",
@@ -3033,6 +3099,17 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
     # was refused; the two gates must agree.
     if type(port) is not int or not (min_port <= port <= 65535) \
             or type(host) is not str or len(host) > 64:
+        return False
+    # candidate15 (attack R15): in production a beacon
+    # may not steer clients at well-known high-port
+    # services (Redis/Mongo/memcached/etcd/MySQL/
+    # Postgres/RabbitMQ/Elasticsearch/...), paired host
+    # or not -- pairing trusts a host to run a 3Mac
+    # peer, not to receive traffic on its service ports.
+    if addr_mode == "production" and port in (
+            2375, 2376, 2379, 2380, 3306, 5432, 5672,
+            6379, 6380, 9200, 9300, 11211, 15672,
+            27017, 27018, 50070, 50075):
         return False
     if "%" in host:
         # candidate11-r1 (attack N17): a link-local host with
@@ -3770,7 +3847,7 @@ def _file_lock(path, flags, create=True):
         fh.close()
 
 
-def _read_line_deadline(sock, deadline):
+def _read_line_deadline(sock, deadline, on_partial=None):
     """Read one JSON line under a TOTAL deadline.  Framing is the
     first newline: bytes after it in the same chunk are pipelined
     garbage and rejected, and a peer dripping trailing bytes after
@@ -3806,6 +3883,13 @@ def _read_line_deadline(sock, deadline):
             return b"".join(parts)
         parts.append(chunk)
         total += len(chunk)
+        if on_partial is not None:
+            # candidate15 (attack T02): bytes arrived but
+            # no complete line yet -- this connection is
+            # talking, not silent; eviction must prefer a
+            # truly silent connection over it.
+            on_partial()
+            on_partial = None
 
 
 def _send_all_deadline(sock, data, deadline):
@@ -4349,10 +4433,24 @@ class _Server:
         victim_at = None
         fallback = None
         fallback_at = None
+        # candidate15 (attack T02): a connection that has
+        # sent part of a line is talking, not silent --
+        # a silent flood must not evict the oldest
+        # partial honest request first.  Truly silent
+        # connections are evicted before partial ones at
+        # every tier; partials are only the last resort
+        # (a 1-byte drip flood gains no immunity once no
+        # silent connection remains).
+        partial = None
+        partial_at = None
         for conn, meta in self._conn_meta.items():
             if meta[2]:
                 continue                   # already delivered a line
             if group is not None and meta[0] != group:
+                continue
+            if len(meta) > 4 and meta[4]:
+                if partial_at is None or meta[1] < partial_at:
+                    partial, partial_at = conn, meta[1]
                 continue
             if fallback_at is None or meta[1] < fallback_at:
                 fallback, fallback_at = conn, meta[1]
@@ -4361,6 +4459,8 @@ class _Server:
                     victim, victim_at = conn, meta[1]
         if victim is None:
             victim = fallback
+        if victim is None:
+            victim = partial
         if victim is None:
             return False
         meta = self._conn_meta.pop(victim)
@@ -4522,7 +4622,8 @@ class _Server:
                                 < MAX_RATE_IPS:
                             self._group_last_admit[group] = now
                         self._conn_meta[conn] = [group, now,
-                                                 False, group]
+                                                 False, group,
+                                                 False]
                     if refuse:
                         # v13.29-fix-burst: decide silent-vs-busy
                         # HERE, under the lock, from the group's
@@ -4609,8 +4710,14 @@ class _Server:
             # TOTAL read deadline, not per-recv: a slowloris dripping
             # one byte just inside each 2s recv timeout previously
             # held a connection slot (of MAX_CONN) indefinitely.
+            def _mark_partial():
+                with self._conns_lock:
+                    _meta = self._conn_meta.get(conn)
+                    if _meta is not None and len(_meta) > 4:
+                        _meta[4] = True
             buf = _read_line_deadline(
-                conn, time.monotonic() + self.read_deadline)
+                conn, time.monotonic() + self.read_deadline,
+                on_partial=_mark_partial)
             if not buf:
                 return
             # A complete line arrived: this connection is no longer
@@ -15423,16 +15530,48 @@ class Phone:
                              paired_hosts=self._paired_hosts,
                              allow_legacy=self.legacy_migration):
             return _snapshot(record) if isinstance(record, dict) else record
+        # candidate15 (attack T04): only the restaurant
+        # and receipt-peer identities can re-point this
+        # record, so only their beacons are verified --
+        # verifying every discovery beacon (each paying
+        # the signature floor) let 128 garbage beacons
+        # stall refresh ~2.7s per call, aging the
+        # commitment past its acceptance window.  A
+        # bounded negative cache additionally remembers
+        # beacons already proven bad (by canonical
+        # digest), so re-feeding the same targeted
+        # garbage is free; expiry is inside the digest,
+        # so a re-issued beacon is verified fresh.
+        rest_id = key_id_of(record["restaurant_pub"])
+        _needed = {rest_id} | {
+            r.get("peer_id")
+            for r in record.get("receipts", [])
+            if isinstance(r, dict)}
+        _bad = getattr(self, "_refresh_bad_beacons", None)
+        if _bad is None:
+            _bad = self._refresh_bad_beacons = {}
         by_id = {}
         for b in beacons:
-            if isinstance(b, dict) and beacon_ok(b, self.addr_mode, self._paired_hosts):
+            if not isinstance(b, dict) \
+                    or b.get("peer_id") not in _needed:
+                continue
+            try:
+                _digest = sha256_hex(canonical(b))
+            except _EXPECTED_ERRORS:
+                continue
+            if _digest in _bad:
+                continue
+            if beacon_ok(b, self.addr_mode, self._paired_hosts):
                 old = by_id.get(b["peer_id"])
                 # highest seq wins: replaying an older unexpired
                 # beacon must not redirect to a stale address
                 if old is None or b["seq"] > old["seq"]:
                     by_id[b["peer_id"]] = _snapshot(b)
+            else:
+                if len(_bad) >= 4096:
+                    _bad.pop(next(iter(_bad)))
+                _bad[_digest] = True
         out = _snapshot(record)
-        rest_id = key_id_of(record["restaurant_pub"])
         if rest_id in by_id:
             out["restaurant_addr"] = by_id[rest_id]["addr"]
         addrs = []
@@ -17088,6 +17227,20 @@ for _aliases, _factor, _base in (
           "miles"), Fraction(1609344, 10), "\u0633\u0645")):
     for _alias in _aliases:
         _ITEM_UNITS[_alias] = (_factor, _base)
+# candidate15 (attack R01): duration units convert like
+# every other unit (60 دقيقه = 1 ساعه, 90 دقيقه = 1.5
+# ساعه, 3600 ثانيه = 1 ساعه) -- one reading, one price.
+for _aliases, _factor, _base in (
+        (("دقيقه", "دقائق", "minute", "minutes", "min"),
+         Fraction(1), "دقيقه"),
+        (("ساعه", "ساعات", "hour", "hours", "hr", "hrs"),
+         Fraction(60), "دقيقه"),
+        (("ثانيه", "ثواني", "second", "seconds", "sec"),
+         Fraction(1, 60), "دقيقه"),
+        (("يوم", "ايام", "day", "days"),
+         Fraction(1440), "دقيقه")):
+    for _alias in _aliases:
+        _ITEM_UNITS[_alias] = (_factor, _base)
 _ITEM_PLURAL_SKIP = {"\u0632\u0648\u062c", "\u062c\u0648\u0632",
                      "\u0642\u062f\u0645", "\u0645\u064a\u0644",
                      "\u0643\u062c\u0645", "\u062c\u0646\u064a\u0647"}
@@ -17157,6 +17310,36 @@ def _item_name_key(name):
               "\u2187": "50", "\u2188": "100000"}
     name = "".join(_roman.get(ch, ch) for ch in name)
     name = name.replace("\u00df", "ss").replace("\u1e9e", "SS")
+    # candidate15 (attacks R02/R03/R04): exponent,
+    # additive-offer and range spellings are quantities
+    # (10² = 100, 2³ = 8; 1+1 = 2, 10+5 = 15 قطعه;
+    # 2-3 = 2 الى 3 قطع) -- NFKD alone read 10² as 102
+    # and + / - stayed distinguishing punctuation.
+    # Bounded exponent so a hostile token cannot mint
+    # a giant integer; a bare + with no digit pair
+    # (بيبسي+, c++) stays distinguishing.
+    _sup = {"⁰": "0", "¹": "1", "²": "2", "³": "3",
+            "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7",
+            "⁸": "8", "⁹": "9"}
+
+    def _pow_fold(m):
+        _base, _exp = int(m.group(1)), int(
+            "".join(_sup[c] for c in m.group(2)))
+        if _base > 1000 or _exp > 12:
+            return m.group(0)
+        return str(_base ** _exp)
+    name = re.sub(r"(\d{1,6})([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})",
+                  _pow_fold, name)
+    for _ in range(8):
+        _folded = re.sub(
+            r"(\d{1,9})\s*\+\s*(\d{1,9})",
+            lambda m: str(int(m.group(1))
+                          + int(m.group(2))), name)
+        if _folded == name:
+            break
+        name = _folded
+    name = re.sub(r"(\d)\s*[-–—]\s*(\d)",
+                  r"\1 الى \2", name)
     # candidate10 (attacks M04/M07/M08): vulgar fractions to
     # a protected fraction token (NFKD would split 1/2 into
     # two words), alef-wasla to alef, hamza carriers unified
@@ -17315,12 +17498,25 @@ def _item_name_key(name):
         "spicy": "حار", "بدون": "خاليمن",
         "كانز": "علبه", "زجاجه": "ازازه",
         "قزازه": "ازازه", "bottle": "ازازه",
-        "can": "علبه"}
+        "can": "علبه",
+        # candidate15 (attack R07): acronym expansion
+        # (XL = اكس لارج, XXL = 2 اكس لارج, BBQ =
+        # باربكيو) is one menu reading.
+        "xl": "xlarge", "xxl": "2xlarge",
+        "bbq": "باربكيو", "لارج": "large"}
     _pre = []
     _i = 0
     while _i < len(words):
         _w = words[_i]
         _nxt = words[_i + 1] if _i + 1 < len(words) else None
+        # candidate15 (attacks R07/R19): اكس لارج is the
+        # XL size token; درجه/° is a unit marker like
+        # بالمائة above (فرن 180 درجه = فرن 180°, the
+        # symbol already folds to a separator).
+        if _w == "اكس" and _nxt == "لارج":
+            _pre.append("xlarge"); _i += 2; continue
+        if _w in ("درجه", "درجات", "degree", "degrees"):
+            _i += 1; continue
         if _w in ("معلقه", "ملعقه") and _nxt in (
                 "كبيره", "كبير", "صغيره", "صغير"):
             _pre.extend(("15" if _nxt.startswith("كبير")
@@ -17342,7 +17538,7 @@ def _item_name_key(name):
         if _w == "ج" and _nxt == "م":
             _pre.append("جنيه"); _i += 2; continue
         if _w in ("حجم", "size") and _nxt is not None \
-                and _syn.get(_nxt, _nxt) in (
+                and _syn.get(_nxt.lower(), _nxt) in (
                     "large", "small", "medium"):
             _i += 1; continue
         if _w in ("عبوه", "عبوات") and _nxt is not None \
@@ -17363,7 +17559,7 @@ def _item_name_key(name):
                         else str(float(_prod)))
             _i += 3
             continue
-        _tok = _syn.get(_w, _w)
+        _tok = _syn.get(_w.lower(), _w)
         # candidate13 (attack Q07): a synonym root inside
         # a compound (فراخمشويه, كوكاكولا) folds like the
         # spaced token.
@@ -17376,7 +17572,12 @@ def _item_name_key(name):
             _tok = _tok.replace(_root, _canon)
         _pre.append(_tok)
         _i += 1
-    words = _pre
+    # candidate15 (attack R06): a repeated token
+    # (كيك كيك/عصير عصير) is the same reading once --
+    # consecutive duplicates of a non-digit word fold.
+    words = [_w for _j, _w in enumerate(_pre)
+             if _j == 0 or _w != _pre[_j - 1]
+             or _w[:1].isdigit()]
     # candidate10 (attacks M01-M04): unit aliases, exact unit
     # conversions, Arabic number words and fraction words
     # fold to one quantity in a base unit -- 500\u0645\u0644/500ml,
@@ -17634,6 +17835,22 @@ def _item_name_key(name):
     # a second reading (كوكاكولا/كوكا كولا, عصيربرتقال/
     # عصير برتقال) -- the comparison key carries no
     # spaces at all.
+    # candidate14 (frozen60 F18): this join is also what
+    # closes the ideographic-space split (كي<U+3000>ك ==
+    # كيك, one price); NFKD folds U+3000 to a plain space
+    # and the join removes it.  Regression probe:
+    # targeted-probes/probe_f18_ideographic.py (9/9 seps).
+    # candidate15 (attack R05): word order is not a
+    # second reading (كيك شوكولاته/شوكولاته كيك,
+    # فراخ مشويه/مشويه فراخ) -- tokens sort before the
+    # join, which also keeps the per-item qty cap
+    # bound to the one item across spellings.  Only
+    # when every token is a whole word (>= 3 chars):
+    # sorting fragments would break the compound-
+    # spacing join above (كي ك must join كيك, F18).
+    if all(len(_w) >= 3 or _w[:1].isdigit()
+           for _w in words):
+        words = sorted(words)
     key = "".join(words)
     key = key.replace("\x00", "/").replace("\x01", ".")
     return key
