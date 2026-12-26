@@ -2300,13 +2300,21 @@ _BIDI_CONTROLS = frozenset(
     "\u2066\u2067\u2068\u2069\ufeff")
 
 
+# candidate7 (attack A01/A02): blank-rendering fillers are Lo/So
+# by category but draw nothing -- a name/address/region made of
+# them looks empty, and one appended to a real name looks like
+# the same name at a second price.
+_BLANK_FILLERS = "\u115f\u1160\u2800\u3164\uffa0"
+
+
 def _has_visible_text(v):
     """True iff a string carries at least one visible base character.
     Whitespace (incl. NBSP), zero-width/format and control characters
     alone are not an address/region/item name: candidate3 rejected the
     empty address but still accepted ' ', NBSP and ZWSP (attack E20)."""
     return type(v) is str and any(
-        unicodedata.category(ch)[0] in "LNPS" for ch in v)
+        ch not in _BLANK_FILLERS
+        and unicodedata.category(ch)[0] in "LNPS" for ch in v)
 
 
 def _has_bidi_control(v):
@@ -2323,10 +2331,23 @@ def _display_text_ok(v):
     # (Cn) characters render as blank/tofu depending on font, so
     # a name/label carrying one can visually equal another name
     # at another price -- refused like the control classes.
-    return _has_visible_text(v) and not any(
-        unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs",
-                                     "Co", "Cn")
-        for ch in v)
+    if not _has_visible_text(v):
+        return False
+    # candidate7 (attack A05): a stacked combining-mark run
+    # (zalgo) can obscure the base text / neighbouring lines;
+    # legitimate diacritics never stack this deep.
+    run = 0
+    for ch in v:
+        if ch in _BLANK_FILLERS or unicodedata.category(ch) in (
+                "Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"):
+            return False
+        if unicodedata.category(ch) in ("Mn", "Me", "Mc"):
+            run += 1
+            if run > 4:
+                return False
+        else:
+            run = 0
+    return True
 
 
 def _is_hex(v, n):
@@ -2497,8 +2518,12 @@ def _normalize_paired_addrs(paired_addrs):
         host = entry[0] if isinstance(entry, (list, tuple)) else entry
         if not isinstance(host, str):
             raise ValueError("bad paired_addrs")
-        ipaddress.ip_address(host)   # raises unless a literal IP
-        hosts.add(host)
+        _ip = ipaddress.ip_address(host)  # raises unless literal
+        # candidate7 (attack A17): paired identity is the IP,
+        # not its spelling -- expanded/mapped/uppercase forms
+        # of one host pair that host.
+        _mapped = getattr(_ip, "ipv4_mapped", None)
+        hosts.add(str(_mapped if _mapped is not None else _ip))
     return frozenset(hosts)
 
 
@@ -2587,7 +2612,15 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
         if mapped is not None and target.is_loopback:
             return False
         if target.is_loopback or target.is_private:
-            return str(target) in {str(h) for h in paired_hosts}
+            def _paired_key(h):
+                try:
+                    _hip = ipaddress.ip_address(h)
+                except (ValueError, TypeError):
+                    return str(h)
+                _hm = getattr(_hip, "ipv4_mapped", None)
+                return str(_hm if _hm is not None else _hip)
+            return str(target) in {_paired_key(h)
+                                   for h in paired_hosts}
         if not target.is_global or target.is_link_local \
                 or target.is_multicast or target.is_unspecified:
             return False
@@ -2850,6 +2883,65 @@ _LIVE_PHONES = {}          # realpath(durable path) -> WeakSet[Phone]
 # final state, executed 0/2).
 _STATE_SAVE_LOCKS = {}
 _STATE_SAVE_LOCKS_GUARD = threading.Lock()
+
+
+# candidate7 (attack H16): executed-identity registry shared by
+# every live instance of one peer_id in this process.  A clone
+# with the same key and a fresh state file has an empty local
+# executed index, so the same commit executed once per clone.
+# The shared registry (accept retained for the receipt/commit
+# freshness window) makes the second instance answer duplicate
+# instead of executing again.  In-process only: clones on
+# other devices still need a shared durable anchor.
+_IDENTITY_EXECUTED = {}
+_IDENTITY_LOCKS = {}
+_IDENTITY_GUARD = threading.Lock()
+_IDENTITY_KEEP_S = STORE_TTL + CLOCK_SKEW + COMMIT_MAX_SKEW
+
+
+def _identity_lock(peer_id):
+    with _IDENTITY_GUARD:
+        lock = _IDENTITY_LOCKS.get(peer_id)
+        if lock is None:
+            lock = _IDENTITY_LOCKS[peer_id] = threading.RLock()
+        return lock
+
+
+def _identity_prune(entries):
+    cutoff = now_s() - _IDENTITY_KEEP_S
+    while entries:
+        digest = next(iter(entries))
+        if entries[digest][0]["ts"] >= cutoff:
+            break
+        del entries[digest]
+
+
+def _identity_prior(peer_id, commit):
+    digest = Phone._executed_digest(commit["customer_pub"],
+                                    commit["nonce"])
+    with _IDENTITY_GUARD:
+        entries = _IDENTITY_EXECUTED.get(peer_id, {})
+        _identity_prune(entries)
+        hit = entries.get(digest)
+    if hit is None:
+        return None
+    accept, hash_, order_id, customer_pub = hit
+    if hash_ != commit["hash"] or order_id != commit["order_id"] \
+            or customer_pub != commit["customer_pub"]:
+        return {"error": "commit refused"}
+    return {"proto": PROTOCOL_VERSION, "accept": dict(accept),
+            "duplicate": True}
+
+
+def _identity_record(peer_id, commit, accept):
+    digest = Phone._executed_digest(commit["customer_pub"],
+                                    commit["nonce"])
+    with _IDENTITY_GUARD:
+        entries = _IDENTITY_EXECUTED.setdefault(peer_id, {})
+        _identity_prune(entries)
+        entries[digest] = (dict(accept), commit["hash"],
+                           commit["order_id"],
+                           commit["customer_pub"])
 
 
 def _state_save_lock(path):
@@ -4231,6 +4323,25 @@ class MeetingPoint:
         # later cwd split one identity into two state files.
         self.state_path = os.path.abspath(state_path) \
             if state_path else state_path
+        # candidate7 (attack J9): a meeting point pointed at a
+        # live phone's state_path (or a phone-shaped state
+        # file) must not write beacon state over the phone's
+        # dedupe evidence.  It keeps its own sidecar file
+        # beside it instead; both identities survive.
+        if self.state_path and _live_phone_owns(self.state_path):
+            self.state_path = self.state_path + ".meeting"
+        elif self.state_path and os.path.lexists(self.state_path):
+            try:
+                _existing = _strict_json(_read_bounded(
+                    self.state_path, MAX_STATE_BYTES))
+            except _EXPECTED_ERRORS:
+                _existing = None
+            if isinstance(_existing, dict) \
+                    and "beacons" not in _existing \
+                    and ("accepted" in _existing
+                         or "executed" in _existing
+                         or "generation" in _existing):
+                self.state_path = self.state_path + ".meeting"
         self.beacons = {}
         # v13.23-fixC (round-4 M9-new): first-seen (arrival) time
         # per peer_id, recorded by THIS point when the beacon was
@@ -4319,6 +4430,11 @@ class MeetingPoint:
         # _load_beacons -- see there.
         self._beacons_degraded = False
         self._beacons_loaded_at = None
+        # candidate7 (attack J2): peer_ids loaded as degraded
+        # seq anchors only; excluded from persisted payloads
+        # until the owner re-announces above the anchor, so an
+        # unrelated announce + restart cannot launder them.
+        self._degraded_anchor_ids = set()
         # Task-B (reserved lookup lane): monotonic deadline until
         # which lookups use the reserved lane (see _LOOKUP_LANE_*
         # constants).  0.0 means closed.  Set only when a newcomer
@@ -4439,6 +4555,12 @@ class MeetingPoint:
                 if isinstance(kv[1], dict) else 0)
             if isinstance(b, dict) and b.get("peer_id") == pid
             and _is_int(b.get("expiry")) and b["expiry"] >= now]
+        # candidate7 (attack J17): never verify more candidates
+        # than can be kept, and (below) never spend unbounded
+        # startup time verifying a foreign file.
+        self._parse_had_beacons = bool(beacons)
+        self._parse_truncated = len(candidates) > MAX_MEETING_BEACONS
+        candidates = candidates[:MAX_MEETING_BEACONS]
         kept = {}
         _mac_ok = False
         if self._beacon_state_mac_key and isinstance(data, dict) \
@@ -4458,13 +4580,25 @@ class MeetingPoint:
                                  self._paired_hosts)
                 for _pid, b in candidates]
         elif candidates:
+            # candidate7 (J17): foreign (non-MAC) state gets a
+            # bounded verify budget in batches; a planted file
+            # of invalid-signature beacons cannot drain startup
+            # linearly with its size.  Truncation is degraded.
+            verdicts = []
+            _deadline = time.monotonic() + 2.0
             with ThreadPoolExecutor(
                     max_workers=min(32, len(candidates))) as pool:
-                verdicts = list(pool.map(
-                    lambda item: beacon_ok(
-                        item[1], self.addr_mode,
-                        self._paired_hosts),
-                    candidates))
+                for _i in range(0, len(candidates), 32):
+                    if _i and time.monotonic() > _deadline:
+                        self._parse_truncated = True
+                        verdicts.extend(
+                            [False] * (len(candidates) - _i))
+                        break
+                    verdicts.extend(pool.map(
+                        lambda item: beacon_ok(
+                            item[1], self.addr_mode,
+                            self._paired_hosts),
+                        candidates[_i:_i + 32]))
         else:
             verdicts = []
         if candidates:
@@ -4481,7 +4615,32 @@ class MeetingPoint:
         # vesting/liveness cannot be imported.
         self._parse_mac_ok = _mac_ok
         self._parse_mac_present = isinstance(data, dict) \
+            and "mac" in data
+        self._parse_mac_is_str = isinstance(data, dict) \
             and isinstance(data.get("mac"), str)
+        # candidate7 (J1): an unsigned/foreign state carrying
+        # presence/first-seen CLAIMS (live, multi-bucket
+        # continuity, ancient first-seen) is the H6 forgery
+        # shape.  A bare unsigned beacon table (legacy/preload
+        # shape, no claims) keeps loading: beacons are signed.
+        _claim = False
+        _saved_p = data.get("presence") if isinstance(data, dict) \
+            else None
+        _saved_f = data.get("first_seen") \
+            if isinstance(data, dict) else None
+        if isinstance(_saved_p, dict):
+            for _pid, _e in _saved_p.items():
+                if _pid in kept and isinstance(_e, dict) and (
+                        _e.get("live") == 1
+                        or (isinstance(_e.get("buckets"), list)
+                            and len(_e["buckets"]) >= 2)):
+                    _claim = True
+        if isinstance(_saved_f, dict):
+            for _pid, _ts in _saved_f.items():
+                if _pid in kept and _is_int(_ts) \
+                        and _ts < now - 7200:
+                    _claim = True
+        self._parse_presence_claim = _claim
         self._parse_version_present = isinstance(data, dict) \
             and "version" in data
         first_seen = {}
@@ -4544,11 +4703,18 @@ class MeetingPoint:
             return
         self._beacons_degraded = False
         self._beacons_loaded_at = None
+        self._degraded_anchor_ids = set()
         try:
             with open(self.state_path, "rb") as fh:
                 raw = fh.read(MAX_STATE_BYTES + 1)
         except FileNotFoundError:
-            return
+            # candidate7 (attack J4): a missing primary with a
+            # surviving .bak is not a first start -- fall
+            # through to the .bak degraded-anchor load instead
+            # of forgetting every seq anchor.
+            if not os.path.lexists(self.state_path + ".bak"):
+                return
+            raw = None
         except _EXPECTED_ERRORS:
             raw = None
         beacons = None
@@ -4569,9 +4735,22 @@ class MeetingPoint:
                 # A version-less legacy file's MAC cannot
                 # verify by construction; it keeps the legacy
                 # load path (presence still reset above).
-                _mac_bad = self._parse_mac_present \
+                # candidate7 (attack J1): stripping the MAC
+                # (or making it a non-string) must not evade
+                # degraded mode.  Only the genuine legacy
+                # shape -- a string MAC from before versioning,
+                # version field absent -- keeps the old path.
+                _mac_bad = getattr(self, "_parse_had_beacons",
+                                   False) \
                     and not self._parse_mac_ok \
-                    and self._parse_version_present
+                    and (getattr(self, "_parse_presence_claim",
+                                 False)
+                         or (self._parse_mac_present
+                             and not getattr(
+                                 self, "_parse_mac_is_str", False))
+                         or (getattr(self, "_parse_mac_is_str",
+                                     False)
+                             and self._parse_version_present))
             except _EXPECTED_ERRORS:
                 beacons = None
         if beacons is None:
@@ -4582,6 +4761,8 @@ class MeetingPoint:
                     self._parse_beacon_state(raw_bak)
                 _loaded_raw = raw_bak
                 _from_bak = True
+                if getattr(self, "_parse_truncated", False):
+                    _mac_bad = True
             except _EXPECTED_ERRORS:
                 beacons = None
         if beacons is None:
@@ -4611,9 +4792,13 @@ class MeetingPoint:
         # mode: lookup serves nothing issued before this
         # restart, and only a fresh re-announce (issued after
         # it, seq above the anchor) recovers service.
-        if _from_bak or _mac_bad:
+        if _from_bak or _mac_bad \
+                or getattr(self, "_parse_truncated", False):
             self._beacons_degraded = True
             self._beacons_loaded_at = now_s()
+            self._degraded_anchor_ids = set(self.beacons)
+        else:
+            self._degraded_anchor_ids = set()
 
     def _beacon_state_payload(self, beacons=None, first_seen=None,
                               presence=None):
@@ -4635,6 +4820,11 @@ class MeetingPoint:
             first_seen = self._beacon_first_seen
         if presence is None:
             presence = self._beacon_presence
+        # candidate7 (J2): degraded anchors are not persisted
+        # as trusted beacons (see _degraded_anchor_ids).
+        if getattr(self, "_degraded_anchor_ids", None):
+            beacons = {pid: b for pid, b in beacons.items()
+                       if pid not in self._degraded_anchor_ids}
         self._beacon_state_version = min(
             self._beacon_state_version + 1, 2 ** 63 - 1)
         _body = {
@@ -5636,6 +5826,7 @@ class MeetingPoint:
             # used to run inside this `with` block and re-verified
             # every stored beacon there (see _save_beacons).
             _save_payload = None
+            _rollback = None
             with self._lock:
                 if not self.server.alive:
                     return {"error": "down"}
@@ -5702,6 +5893,19 @@ class MeetingPoint:
                 # quota/full-point branches below); a re-announce
                 # updates in place and never earns a seat shield.
                 admitted_by_eviction = False
+                # candidate7 (attack J13): snapshot this peer's
+                # prior entry so a failed persist can roll the
+                # announce back instead of serving it from
+                # memory while acking failure.
+                _rollback = {
+                    "old": _snapshot(old) if old else None,
+                    "first_seen": self._beacon_first_seen.get(
+                        b["peer_id"]),
+                    "presence": copy.deepcopy(
+                        self._beacon_presence.get(b["peer_id"])),
+                    "anchor": b["peer_id"] in getattr(
+                        self, "_degraded_anchor_ids", set()),
+                    "victim": None}
                 if old is None:
                     # fix-prep angle 26, reconciled with the M9
                     # newcomer promise: freeze a burst that
@@ -5873,6 +6077,15 @@ class MeetingPoint:
                             self._seniority_ids(group, now), now)
                         if victim is None:
                             return {"error": "group full"}
+                        if _rollback is not None:
+                            _rollback["victim"] = (
+                                victim["peer_id"],
+                                _snapshot(victim),
+                                self._beacon_first_seen.get(
+                                    victim["peer_id"]),
+                                copy.deepcopy(
+                                    self._beacon_presence.get(
+                                        victim["peer_id"])))
                         self.beacons.pop(victim["peer_id"], None)
                         self._beacon_first_seen.pop(
                             victim["peer_id"], None)
@@ -5948,6 +6161,15 @@ class MeetingPoint:
                             # the newcomer instead of killing a
                             # protected member (R8-M3).
                             return {"error": "group full"}
+                        if _rollback is not None:
+                            _rollback["victim"] = (
+                                victim["peer_id"],
+                                _snapshot(victim),
+                                self._beacon_first_seen.get(
+                                    victim["peer_id"]),
+                                copy.deepcopy(
+                                    self._beacon_presence.get(
+                                        victim["peer_id"])))
                         self.beacons.pop(victim["peer_id"], None)
                         self._beacon_first_seen.pop(
                             victim["peer_id"], None)
@@ -5988,6 +6210,12 @@ class MeetingPoint:
                         or now - entry["live_at"] > MEETING_LIVE_TTL:
                     self._enqueue_probe(b["peer_id"])
                 self.beacons[b["peer_id"]] = _snapshot(b)
+                # candidate7 (J2): re-announce above the anchor
+                # recovers this peer; it may persist again.
+                if old is not None and _is_int(b.get("seq")) \
+                        and _is_int(old.get("seq")) \
+                        and b["seq"] > old["seq"]:
+                    self._degraded_anchor_ids.discard(b["peer_id"])
                 # Task-B (reserved lookup lane): a first-time
                 # announce opens the lookup lane window (see
                 # _LOOKUP_LANE_WINDOW_S).  `old is None` means this
@@ -6035,6 +6263,46 @@ class MeetingPoint:
                 # to persist), so only a real failed write on a
                 # point WITH a state_path refuses here.
                 if not self._save_beacons(_save_payload):
+                    # candidate7 (J13): ack and service agree --
+                    # roll this announce back (unless a newer
+                    # announce already superseded it).
+                    if _rollback is not None:
+                        with self._lock:
+                            _cur = self.beacons.get(b["peer_id"])
+                            if _cur == b:
+                                if _rollback["old"] is None:
+                                    self.beacons.pop(
+                                        b["peer_id"], None)
+                                    self._beacon_first_seen.pop(
+                                        b["peer_id"], None)
+                                    self._beacon_presence.pop(
+                                        b["peer_id"], None)
+                                else:
+                                    self.beacons[b["peer_id"]] = \
+                                        _rollback["old"]
+                                    if _rollback["first_seen"] \
+                                            is not None:
+                                        self._beacon_first_seen[
+                                            b["peer_id"]] = \
+                                            _rollback["first_seen"]
+                                    if _rollback["presence"] \
+                                            is not None:
+                                        self._beacon_presence[
+                                            b["peer_id"]] = \
+                                            _rollback["presence"]
+                                if _rollback["anchor"]:
+                                    self._degraded_anchor_ids.add(
+                                        b["peer_id"])
+                                _vic = _rollback["victim"]
+                                if _vic and _vic[0] \
+                                        not in self.beacons:
+                                    self.beacons[_vic[0]] = _vic[1]
+                                    if _vic[2] is not None:
+                                        self._beacon_first_seen[
+                                            _vic[0]] = _vic[2]
+                                    if _vic[3] is not None:
+                                        self._beacon_presence[
+                                            _vic[0]] = _vic[3]
                     return {"error": "state save failed"}
             return {"ok": True, "proto": PROTOCOL_VERSION}
         if cmd == "lookup" and set(msg) == {"cmd", "proto", "region"}:
@@ -6126,7 +6394,18 @@ class MeetingPoint:
 
 
 # ------------------------------------------------------------------ phone ----
-def _tombstone_mac(key, gen, digest, seen, max_seen, outbox):
+def _tombstone_mac(key, gen, digest, seen, max_seen, outbox,
+                   seen_epoch=0, seen_count=0, seen_tail=""):
+    # candidate7 (attack J20): the seen-journal anchor
+    # (epoch, line count, tail MAC) rides in the tombstone so
+    # a prefix-truncated journal is detected, not forgotten.
+    if seen_epoch or seen_count or seen_tail:
+        return hmac.new(
+            _subkey(key.priv, "tombstone-v2"),
+            ("3mac-tombstone-v2|%d %s %d %d %d %d %d %s"
+             % (gen, digest, seen, max_seen, outbox,
+                seen_epoch, seen_count, seen_tail)).encode(),
+            hashlib.sha256).hexdigest()
     return hmac.new(
         _subkey(key.priv, "tombstone-v1"),
         ("3mac-tombstone-v1|%d %s %d %d %d"
@@ -6150,9 +6429,9 @@ def _parse_tombstone_raw(raw, key, allow_legacy=False):
     legacy-migration window (allow_legacy) when no MACed slot exists;
     outside the window it is unauthenticated and ignored, so a forged
     state cannot pair itself with a matching unsigned tombstone."""
-    closed = (2 ** 53, "", True, 0, True)
+    closed = (2 ** 53, "", True, 0, True, 0, 0, "")
     if not raw.strip(b"\x00 \t\r\n"):
-        return (0, "", False, 0, False)   # created, never written
+        return (0, "", False, 0, False, 0, 0, "")
     slots = [raw[i:i + TOMBSTONE_SLOT_BYTES]
              for i in range(0, len(raw), TOMBSTONE_SLOT_BYTES)]
     if len(slots) > 2 and any(
@@ -6172,12 +6451,15 @@ def _parse_tombstone_raw(raw, key, allow_legacy=False):
         # (no complete record shape) may still hint, preserving the
         # torn-slot recovery the dual-slot design exists for.
         _structured = (
-            len(fields) == 6 and fields[0].isascii()
+            len(fields) in (6, 9) and fields[0].isascii()
             and fields[0].isdigit() and len(fields[0]) <= 16
             and _is_hex(fields[1], 64) and fields[2] in ("0", "1")
             and fields[3].isascii() and fields[3].isdigit()
             and len(fields[3]) <= 16 and fields[4] in ("0", "1")
-            and _is_hex(fields[5], 64)) or (
+            and _is_hex(fields[-1], 64)
+            and (len(fields) == 6 or (
+                fields[5].isdigit() and fields[6].isdigit()
+                and (fields[7] == "-" or _is_hex(fields[7], 64))))) or (
             len(fields) == 2 and fields[0].isascii()
             and fields[0].isdigit() and len(fields[0]) <= 16
             and _is_hex(fields[1], 64) and not allow_legacy)
@@ -6194,21 +6476,32 @@ def _parse_tombstone_raw(raw, key, allow_legacy=False):
                 if not _is_int(gen, 0, 2 ** 53) \
                         or not _is_hex(digest, 64):
                     continue
-                valid.append((gen, digest, False, 0, False, idx, False))
-            elif len(fields) == 6:
+                valid.append((gen, digest, False, 0, False, idx,
+                              False, 0, 0, ""))
+            elif len(fields) in (6, 9):
                 gen, digest = int(fields[0]), fields[1]
                 seen, max_seen, outbox = (int(fields[2]),
                                           int(fields[3]),
                                           int(fields[4]))
+                if len(fields) == 9:
+                    seen_epoch, seen_count = int(fields[5]), \
+                        int(fields[6])
+                    seen_tail = "" if fields[7] == "-" else fields[7]
+                else:
+                    seen_epoch, seen_count, seen_tail = 0, 0, ""
                 if not _is_int(gen, 0, 2 ** 53) \
                         or not _is_hex(digest, 64) \
                         or seen not in (0, 1) or outbox not in (0, 1) \
                         or not _is_int(max_seen, 0, 2 ** 53) \
-                        or not _is_hex(fields[5], 64) \
+                        or not _is_int(seen_epoch, 0, 2 ** 53) \
+                        or not _is_int(seen_count, 0, 2 ** 53) \
+                        or (seen_tail and not _is_hex(seen_tail, 64)) \
+                        or not _is_hex(fields[-1], 64) \
                         or not hmac.compare_digest(
-                            fields[5], _tombstone_mac(
+                            fields[-1], _tombstone_mac(
                                 key, gen, digest, seen, max_seen,
-                                outbox)):
+                                outbox, seen_epoch, seen_count,
+                                seen_tail)):
                     if _structured:
                         structured_foreign = True
                     continue
@@ -6227,7 +6520,8 @@ def _parse_tombstone_raw(raw, key, allow_legacy=False):
                 # file's max_seen_ts), so it can no longer push the
                 # high-water mark forward.
                 valid.append((gen, digest, bool(seen), max_seen,
-                              bool(outbox), idx, True))
+                              bool(outbox), idx, True,
+                              seen_epoch, seen_count, seen_tail))
         except (ValueError, OverflowError):
             continue
     if not valid:
@@ -6238,7 +6532,7 @@ def _parse_tombstone_raw(raw, key, allow_legacy=False):
         # a verified state MAC (crash during a legacy tombstone
         # write); anything else fails closed.
         if hint is not None and hint <= 2 ** 53:
-            return (hint, "", False, 0, False)
+            return (hint, "", False, 0, False, 0, 0, "")
         return closed
     maced = [v for v in valid if v[6]]
     pool = maced or valid
@@ -6247,12 +6541,14 @@ def _parse_tombstone_raw(raw, key, allow_legacy=False):
     if len({v[1] for v in best}) > 1:
         return closed          # same generation, conflicting hashes
     gen, digest = best[0][0], best[0][1]
+    _anchor = max(pool, key=lambda v: (v[7], v[8]))
     return (gen, digest, any(v[2] for v in pool if v[0] == gen),
             # v13.26-fix (D11b): clamp the returned clock anchor
             # (see the max_seen note above) -- a future value
             # proves a local clock jump, not tampering.
             min(max(v[3] for v in pool), now_s() + CLOCK_SKEW),
-            any(v[4] for v in pool))
+            any(v[4] for v in pool),
+            _anchor[7], _anchor[8], _anchor[9])
 
 
 class Phone:
@@ -7512,10 +7808,11 @@ class Phone:
                 _read_bounded(lock_path, 4096), self.key,
                 allow_legacy=self.legacy_migration)
         except _EXPECTED_ERRORS:
-            return (2 ** 53, "", True, 0, True)
+            return (2 ** 53, "", True, 0, True, 0, 0, "")
 
     def _write_tombstone(self, generation=None, state_hash=None,
-                         seen=None, max_seen=None, outbox=None):
+                         seen=None, max_seen=None, outbox=None,
+                         seen_anchor=None):
         """Merge-update the tombstone into the older slot, fsynced.
 
         Merging (max generation, OR of anchors, max clock) means a
@@ -7533,6 +7830,13 @@ class Phone:
         else:
             gen, digest = 0, "0" * 64
             seen_flag, clock, outbox_flag = False, 0, False
+        seen_epoch, seen_count, seen_tail = (
+            current[5], current[6], current[7]) \
+            if current and len(current) > 7 else (0, 0, "")
+        if seen_anchor is not None and (
+                (seen_anchor[0], seen_anchor[1])
+                >= (seen_epoch, seen_count)):
+            seen_epoch, seen_count, seen_tail = seen_anchor
         if generation is not None and generation >= gen:
             gen = generation
             if state_hash:
@@ -7542,12 +7846,14 @@ class Phone:
         if outbox:
             outbox_flag = True
         clock = max(clock, max_seen or 0, self._max_seen_ts)
-        record = "%d %s %d %d %d %s" % (
+        record = "%d %s %d %d %d %d %d %s %s" % (
             gen, digest, 1 if seen_flag else 0, clock,
-            1 if outbox_flag else 0,
+            1 if outbox_flag else 0, seen_epoch, seen_count,
+            seen_tail or "-",
             _tombstone_mac(self.key, gen, digest,
                            1 if seen_flag else 0, clock,
-                           1 if outbox_flag else 0))
+                           1 if outbox_flag else 0,
+                           seen_epoch, seen_count, seen_tail))
         payload = record.encode().ljust(TOMBSTONE_SLOT_BYTES - 1) \
             + b"\n"
         lock_path = self.state_path + ".lock"
@@ -7568,7 +7874,8 @@ class Phone:
                 fields = chunk.strip(
                     b"\x00 \t\r\n").decode(
                         "utf-8", "replace").split()
-                if len(fields) == 6 and fields[0] == str(best[0]) \
+                if len(fields) in (6, 9) \
+                        and fields[0] == str(best[0]) \
                         and fields[1] == best[1]:
                     slot = 1 - idx
                     break
@@ -7800,11 +8107,13 @@ class Phone:
             # already carries the quarantine fields.
             qfetch = dict(self._seen_fetch_quarantined)
             qproof = dict(self._seen_proof_quarantined)
+            _journal_macs = []
             for line in raw.splitlines():
                 entry = _strict_json(line)
                 if not isinstance(entry, list) or len(entry) != 6:
                     raise ValueError("corrupt seen journal entry")
                 kind, pub, req, oid, ts, mac = entry
+                _journal_macs.append(mac)
                 if kind not in ("fetch", "proof") or not _is_int(ts) \
                         or not (_is_hex(req, 16) or _is_hex(req, 32)) \
                         or not _is_str(oid, 1, 64) \
@@ -7860,6 +8169,22 @@ class Phone:
                     _qw[key] = max(_qw[key], ts)
                     continue
                 window[key] = max(window.get(key, 0), ts)
+            # candidate7 (attack J20): prefix rollback of the
+            # journal (valid lines truncated away) is detected
+            # against the tombstone anchor.  One extra line is
+            # the crash-lag shape (append landed, anchor write
+            # did not) and is accepted; anything shorter, or a
+            # different tail, fails closed.
+            _tomb = self._read_tombstone()
+            if _tomb and len(_tomb) > 7 and _tomb[6] > 0:
+                _n = len(_journal_macs)
+                _exact = _n == _tomb[6] and _journal_macs \
+                    and _journal_macs[-1] == _tomb[7]
+                _lag = _n == _tomb[6] + 1 and len(_journal_macs) >= 2 \
+                    and _journal_macs[-2] == _tomb[7]
+                if not (_exact or _lag):
+                    raise ValueError(
+                        "seen journal rolled back: fail closed")
             # Entries quarantined at an earlier load whose clock
             # has now caught up rejoin their live window here.
             qfetch = self._fold_quarantined(qfetch, fetch, now_s())
@@ -7899,7 +8224,10 @@ class Phone:
             raise ValueError("bad seen entry")
         jpath = self.state_path + ".seen"
         entry = [kind, key[0], key[1], key[2], ts]
-        line = canonical(entry + [self._seen_journal_mac(entry)]) + b"\n"
+        _entry_mac = self._seen_journal_mac(entry)
+        line = canonical(entry + [_entry_mac]) + b"\n"
+        _compacted = False
+        _epoch = 0
         with _file_lock(jpath, os.O_RDWR | os.O_APPEND) as fh:
             size = os.fstat(fh.fileno()).st_size
             if size + len(line) > MAX_SEEN_JOURNAL_BYTES:
@@ -7910,25 +8238,40 @@ class Phone:
                 # revert) heals the same way; the folded windows are
                 # what fetch/proof just checked against.
                 self._save_state()
+                # candidate7 (J20): new journal epoch anchored
+                # BEFORE the truncate, so a crash mid-compact
+                # reads as a fresh journal, not a rollback.
+                _tomb = self._read_tombstone()
+                _epoch = (_tomb[5] + 1) if _tomb \
+                    and len(_tomb) > 7 else 1
+                self._write_tombstone(
+                    seen=True, seen_anchor=(_epoch, 0, ""))
                 fh.seek(0)
                 fh.truncate(0)
                 size = 0
+                _compacted = True
             fh.write(line)
             fh.flush()
             os.fsync(fh.fileno())
+            fh.seek(0)
+            _count = fh.read(MAX_SEEN_JOURNAL_BYTES + 1).count(b"\n")
             if not size:
                 # First creation: the directory entry itself must be
                 # durable before the blob/proof is returned, else
                 # power loss can lose the journal name and reopen
                 # replay inside the window.
                 _fsync_dir_strict(jpath)
-        # Anchor journal existence in the tombstone (after the
-        # append is durable, so a crash here leaves a valid
-        # unanchored journal that the next persist/save anchors,
-        # never a bricked phone with no journal).
+        # Anchor the journal (existence + J20 count/tail) in
+        # the tombstone after the append is durable; a crash
+        # before this leaves the one-line-lag shape the loader
+        # accepts, never a bricked phone.
         tombstone = self._read_tombstone()
-        if not (tombstone and tombstone[2]):
-            self._write_tombstone(seen=True)
+        if not _compacted:
+            _epoch = tombstone[5] if tombstone \
+                and len(tombstone) > 7 else 0
+        self._write_tombstone(
+            seen=True,
+            seen_anchor=(_epoch, _count, _entry_mac))
 
     def _live_confirmed_marker(self, nonce):
         """Return the confirmed marker for nonce iff it is unexpired,
@@ -11437,12 +11780,29 @@ class Phone:
                 return {"error": DEFINITIVE_REFUSAL,
                         "refusal": self._signed_refusal(commit)}
             return {"error": "commit refused"}
-        with self._commit_lock, self._state_file_lock():
+        with _identity_lock(self.peer_id), self._commit_lock, \
+                self._state_file_lock():
             # finalize atomically: exactly once, also across processes
             # sharing the state file (reload dedupe before deciding)
             with self._lock:
                 if not self._refresh_state():
                     return {"error": "commit refused"}
+                _own_claim = commit["nonce"] in self.accepted \
+                    or self._executed_contains(
+                        commit["customer_pub"], commit["nonce"])
+                _identity_max_ts = self._max_seen_ts
+            # candidate7 (H16): no local evidence but a sibling
+            # instance of this identity already executed it --
+            # duplicate/refused, never a second execution, and
+            # no rehydrate (that would append the order here).
+            if not _own_claim:
+                _shared = _identity_prior(self.peer_id, commit)
+                if _shared is not None:
+                    if _shared.get("duplicate") and commit["ts"] \
+                            < _identity_max_ts - COMMIT_MAX_AGE \
+                            - CLOCK_SKEW:
+                        return {"error": "commit refused"}
+                    return _shared
             # v13.21 (defensive #4): the arrival freshness gate ran
             # BEFORE the fetch phase (up to ~5s of peer fetches); a
             # receipt that expired during the fetch, or a commit
@@ -11708,6 +12068,7 @@ class Phone:
                 # failed save above rolls the accept back and
                 # returns before this line, so the entry stays
                 # for the retry -- a stale entry is harmless.)
+                _identity_record(self.peer_id, commit, accept)
                 self._commit_inflight.pop(
                     (commit["customer_pub"], commit["nonce"]), None)
                 # v13.26-fix-B (round-7 D1): this commit's receipt
@@ -13752,6 +14113,25 @@ class Phone:
                     continue
                 seen.add(nonce)
                 records.append(record)
+        # candidate7 (attack J19): a live confirmed marker in
+        # state with no outbox record is a truncated/rolled-back
+        # outbox, not "no orders" -- fail closed like a missing
+        # outbox.  Expired markers and records still held in
+        # memory are not evidence of loss.
+        if self.state_path:
+            _tomb = self._read_tombstone()
+            if _tomb and _tomb[4]:
+                _now = now_s()
+                _missing = [
+                    n for n, m in self._confirmed_markers.items()
+                    if isinstance(m, dict)
+                    and _is_int(m.get("expiry"))
+                    and m["expiry"] >= _now
+                    and n not in seen
+                    and n not in self._confirmed]
+                if _missing:
+                    raise ValueError(
+                        "outbox rolled back: fail closed")
         return records
     def refresh_record(self, record, beacons):
         """Re-point a saved record at current addresses after phones
@@ -14368,12 +14748,16 @@ def _retarget_tombstone_hash(raw, key, new_hash):
     parsed = _parse_tombstone_raw(raw, key)
     if not parsed or not parsed[1]:
         return raw
-    gen, _old, seen, max_seen, outbox = parsed
-    record = "%d %s %d %d %d %s" % (
+    gen, _old, seen, max_seen, outbox = parsed[:5]
+    seen_epoch, seen_count, seen_tail = parsed[5:8] \
+        if len(parsed) > 7 else (0, 0, "")
+    record = "%d %s %d %d %d %d %d %s %s" % (
         gen, new_hash, 1 if seen else 0, max_seen,
-        1 if outbox else 0,
+        1 if outbox else 0, seen_epoch, seen_count,
+        seen_tail or "-",
         _tombstone_mac(key, gen, new_hash, 1 if seen else 0,
-                       max_seen, 1 if outbox else 0))
+                       max_seen, 1 if outbox else 0,
+                       seen_epoch, seen_count, seen_tail))
     payload = record.encode().ljust(TOMBSTONE_SLOT_BYTES - 1) + b"\n"
     out = bytearray(raw)
     for idx in range(2):
@@ -14383,7 +14767,7 @@ def _retarget_tombstone_hash(raw, key, new_hash):
             break
         fields = chunk.strip(
             b"\x00 \t\r\n").decode("utf-8", "replace").split()
-        if len(fields) == 6 and fields[0] == str(gen) \
+        if len(fields) in (6, 9) and fields[0] == str(gen) \
                 and fields[1] == parsed[1]:
             out[start:start + TOMBSTONE_SLOT_BYTES] = payload
             return bytes(out)
@@ -15093,11 +15477,23 @@ def _item_name_key(name):
     collapsed to one space (G3)."""
     key = unicodedata.normalize("NFKD", name)
     key = "".join(_NAME_CONFUSABLES.get(ch, ch) for ch in key)
-    key = "".join(
-        ch for ch in key
-        if ch not in "\u034f\ufe0e\ufe0f"
-        and unicodedata.category(ch) not in ("Cf", "Mn", "Me", "Sk"))
-    return " ".join(key.split())
+    # candidate7 (attacks A01/A03/A04): blank fillers dropped,
+    # Arabic orthographic variants folded (ة/ه, ى/ي, tatweel,
+    # curly apostrophe), and Nd digits of any script folded
+    # to their ASCII value -- one reading, one price.
+    _fold = {"\u0629": "\u0647", "\u0649": "\u064a",
+             "\u2019": "'", "\u2018": "'"}
+    out = []
+    for ch in key:
+        if ch in _BLANK_FILLERS or ch == "\u0640" \
+                or ch in "\u034f\ufe0e\ufe0f" \
+                or unicodedata.category(ch) in ("Cf", "Mn", "Me", "Sk"):
+            continue
+        ch = _fold.get(ch, ch)
+        if unicodedata.category(ch) == "Nd":
+            ch = str(unicodedata.digit(ch))
+        out.append(ch)
+    return " ".join("".join(out).split())
 
 
 def _items_subtotal(items):
