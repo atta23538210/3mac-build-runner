@@ -1,7 +1,7 @@
 name: Serverless gate (Python)
 on:
   push:
-    branches: [muse/gate-candidate3]
+    branches: [muse/gate-candidate4]
   workflow_dispatch:
 permissions:
   contents: read
