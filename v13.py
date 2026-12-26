@@ -2586,6 +2586,22 @@ def _region_key(v):
                  "\u0627\u0644\u0648\u0633\u0637"}
     words = [w[2:] if w in _al_strip else w
              for w in key.split()]
+    # candidate17 (attack V13): compass adjective
+    # after the noun (الشرق الشمالي) and English
+    # compass after the place (beni-suef north) are
+    # the same region reading as شمال الشرق / شمال
+    # beni-suef -- fold adjective/English compass
+    # words to the Arabic compass word and move
+    # compass words first before the compound fold.
+    _compass = {"الشمالي": "شمال", "الجنوبي": "جنوب",
+                "الشرقي": "شرق", "الغربي": "غرب",
+                "شمالي": "شمال", "جنوبي": "جنوب",
+                "شرقي": "شرق", "غربي": "غرب",
+                "north": "شمال", "south": "جنوب",
+                "east": "شرق", "west": "غرب"}
+    words = [_compass.get(w, w) for w in words]
+    words = sorted(words, key=lambda w: w not in (
+        "شمال", "جنوب", "شرق", "غرب"))
     # candidate15 (attack R14): compass compound spacing
     # is not a second discovery key (شمال شرق/شمالشرق,
     # جنوب غرب/جنوبغرب are one region reading).
@@ -2754,6 +2770,30 @@ def _address_ok(v):
     if any(_words[_i].lower() in _generic_nouns
            and re.fullmatch(r"[ivxlcdm]{1,15}",
                             _words[_i + 1].lower())
+           for _i in range(len(_words) - 1)):
+        return False
+    # candidate17 (attacks V11/V12/V14): one canonical
+    # fee address.  A letter entrance/apartment suffix
+    # in either script (مدخل ا/a, شقه 5ب/5b), a floor
+    # word (بدروم/ميزانين/روف/اخير for -1/0/roof) and
+    # a postal-code affix (11511 / رمز 11511) each
+    # minted a second accepted spelling for one place
+    # -- refused; the numeric spelling only.  A
+    # standalone 5+ digit token is a postal/phone
+    # affix, not a building number.
+    if any(w in ("بدروم", "ميزانين", "روف", "اخير",
+                 "basement", "mezzanine", "roof",
+                 "رمز", "بريدي", "postal")
+           for w in _words):
+        return False
+    if any(re.fullmatch(r"\d{5,}", w) for w in _words):
+        return False
+    if any(re.fullmatch(r"\d+[a-zA-Z\u0621-\u064a]", w)
+           for w in _words):
+        return False
+    if any(_words[_i] in ("مدخل", "entrance")
+           and re.fullmatch(r"[a-zA-Z\u0621-\u064a]",
+                            _words[_i + 1])
            for _i in range(len(_words) - 1)):
         return False
     _rank = {"مدينه": 0, "city": 0, "منطقه": 1,
@@ -3165,7 +3205,11 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
             3306, 5432, 5601, 5672, 5984, 6379, 6380,
             7001, 7474, 8086, 8161, 9042, 9090, 9200,
             9300, 11211, 15672, 26379, 27017, 27018,
-            28017, 50070, 50075):
+            28017, 50070, 50075,
+            # candidate17 (attack V16): control-plane
+            # ports (Kubernetes API/kubelet, Consul,
+            # Vault, RDP, VNC) join the list.
+            3389, 5900, 6443, 8200, 8500, 10250):
         # candidate16 (attack S16): Cassandra/CouchDB/
         # Neo4j/InfluxDB/Prometheus/ZooKeeper and kin
         # join the R15 service-port list (a list, so
@@ -10395,6 +10439,22 @@ class Phone:
                         self._challenge_reserve_at.append(now_m)
                         self._challenge_sources[_src] = now_m
                         _pending.pop(_src, None)
+                    elif _src_signed and now_m - \
+                            self._challenge_sources[_src] \
+                            >= 0.4 and len(
+                                self._challenge_reserve_at) \
+                            < CHALLENGE_RESERVE_BURST:
+                        # candidate17 (attack W17): a
+                        # source that already signed (a
+                        # CGNAT-shared address whose burst
+                        # an aborted flood burned) draws
+                        # one reserve signature after a
+                        # pause; a continuous flood never
+                        # pauses, and the reserve cap
+                        # bounds pause-and-retry signing.
+                        self._challenge_reserve_at.append(now_m)
+                        self._challenge_sources[_src] = now_m
+                        _pending.pop(_src, None)
                     else:
                         if not _src_signed \
                                 and _src not in _pending:
@@ -15697,7 +15757,12 @@ class Phone:
         # network timing floor (refresh is a local
         # computation, not a signing oracle), under a
         # total budget of 4 verifies per call, round-
-        # robin across identities.  The first valid
+        # robin across identities (candidate17,
+        # attack W01: raised to 24 -- 20 seq-inflated
+        # forgeries ahead of the honest beacon starved
+        # one refresh at budget 4; 24 local verifies
+        # stay well under the U01 first-call bound).
+        # The first valid
         # beacon per identity is its highest-seq valid
         # candidate in the verified prefix, so the rest
         # of that identity is skipped.
@@ -15725,10 +15790,10 @@ class Phone:
         by_id = {}
         _verified = 0
         _round = 0
-        while _verified < 4:
+        while _verified < 24:
             _progress = False
             for _pid, _cands in _groups.items():
-                if _verified >= 4:
+                if _verified >= 24:
                     break
                 if _pid in by_id or _round >= len(_cands):
                     continue
@@ -17319,6 +17384,13 @@ _ITEM_NUM_WORDS = {
     "seventh": Fraction(7), "eighth": Fraction(8),
     "ninth": Fraction(9), "tenth": Fraction(10),
     "تلت": Fraction(1, 3), "تمن": Fraction(1, 8),
+    # candidate17 (attack V08): dual fractions
+    # (تلتين = 2/3, ربعين = 1/2); خمسين stays 50
+    # here -- its dual-fraction reading is contextual
+    # in _item_name_key (كيك خمسين = 2/5, خمسين قطعه
+    # = 50).
+    "تلتين": Fraction(2, 3), "ثلثين": Fraction(2, 3),
+    "ربعين": Fraction(1, 2),
 }
 _ITEM_UNITS = {}
 for _aliases, _factor, _base in (
@@ -17425,7 +17497,28 @@ for _aliases, _factor, _base in (
         # temperature base; Celsius converts affinely
         # in _item_name_key (100 مئويه = 212 فهرنهايت).
         (("فهرنهايت", "fahrenheit"),
-         Fraction(1), "فهرنهايت")):
+         Fraction(1), "فهرنهايت"),
+        # candidate17 (attacks V05/V06): calendar,
+        # currency and power units convert like the
+        # rest (7 ايام = 1 اسبوع, 12 شهر = 1 سنه,
+        # 100 سنه = 1 قرن; 100 سنت = 1 دولار;
+        # 1000 واط = 1 كيلوواط).
+        (("اسبوع", "اسابيع", "week", "weeks"),
+         Fraction(10080), "دقيقه"),
+        (("شهر", "شهور", "اشهر", "month", "months"),
+         Fraction(43200), "دقيقه"),
+        (("سنه", "سنوات", "سنين", "year", "years"),
+         Fraction(518400), "دقيقه"),
+        (("قرن", "قرون", "century", "centuries"),
+         Fraction(51840000), "دقيقه"),
+        (("دولار", "dollar", "dollars", "usd"),
+         Fraction(1), "دولار"),
+        (("سنت", "سنتات", "cent", "cents"),
+         Fraction(1, 100), "دولار"),
+        (("واط", "watt", "watts", "w"),
+         Fraction(1), "واط"),
+        (("كيلوواط", "kilowatt", "kilowatts", "kw"),
+         Fraction(1000), "واط")):
     for _alias in _aliases:
         _ITEM_UNITS[_alias] = (_factor, _base)
 _ITEM_PLURAL_SKIP = {"\u0632\u0648\u062c", "\u062c\u0648\u0632",
@@ -17545,6 +17638,53 @@ def _item_name_key(name):
               "\u2182": "10000", "\u2183": "100",
               "\u2184": "100", "\u2185": "6", "\u2186": "50",
               "\u2187": "50", "\u2188": "100000"}
+    # candidate17 (attack V07): squared/cubed unit
+    # symbols are the spelled units (㎡ = متر مربع,
+    # ㎥ = متر مكعب, ㏄ = مل); NFKD alone left m2/m3/cc
+    # unbound to the Arabic unit.
+    name = name.replace("㎡", " متر مربع ") \
+        .replace("㎥", " متر مكعب ") \
+        .replace("㏄", " مل ")
+    # candidate17 (attacks V02/V03/V06): spoken
+    # arithmetic and Kelvin are quantities too
+    # (2 في 3 = 6, 6 على 2 = 3, 2 زائد 3 = 5;
+    # 3 تربيع = 9, جذر 9 = 3, 2 اس 3 = 8;
+    # 373 كلفن = 100 مئويه by the rounded offset).
+    # Bounded operands; في/على only between digits,
+    # so كيك في علبه keeps its reading.
+    def _div_fold(m):
+        _f = Fraction(int(m.group(1)), int(m.group(2)))
+        return " %d\x00%d " % (_f.numerator,
+                                _f.denominator)
+    name = re.sub(r"(\d{1,9})\s+(?:في|ضرب)\s+(\d{1,9})",
+                  lambda m: str(int(m.group(1))
+                                * int(m.group(2))), name)
+    name = re.sub(r"(\d{1,9})\s+على\s+(\d{1,9})",
+                  _div_fold, name)
+    name = re.sub(r"(\d{1,9})\s+(?:زائد|زايد)\s+(\d{1,9})",
+                  lambda m: str(int(m.group(1))
+                                + int(m.group(2))), name)
+    name = re.sub(r"(\d{1,6})\s+تربيع",
+                  lambda m: str(int(m.group(1)) ** 2), name)
+    name = re.sub(r"(\d{1,6})\s+تكعيب",
+                  lambda m: str(int(m.group(1)) ** 3), name)
+    def _root_fold(m):
+        _n = int(m.group(1))
+        _r = int(_n ** 0.5)
+        return str(_r) if _r * _r == _n else m.group(0)
+    name = re.sub(r"جذر\s+(\d{1,12})", _root_fold, name)
+    def _pow_word_fold(m):
+        _b, _e = int(m.group(1)), int(m.group(2))
+        if _b > 1000 or _e > 12:
+            return m.group(0)
+        return str(_b ** _e)
+    name = re.sub(r"(\d{1,6})\s+(?:اس|أس|قوه)\s+(\d{1,3})",
+                  _pow_word_fold, name)
+    name = re.sub(
+        r"(-?\d+(?:\.\d+)?)\s*(?:درجه\s*)?"
+        r"(?:كلفن|kelvin)",
+        lambda m: " %s مئويه " % (
+            Fraction(m.group(1)) - 273), name)
     name = "".join(_roman.get(ch, ch) for ch in name)
     name = name.replace("\u00df", "ss").replace("\u1e9e", "SS")
     # candidate15 (attacks R02/R03/R04): exponent,
@@ -17780,7 +17920,10 @@ def _item_name_key(name):
     # جنيه abbreviation; a pack word عبوة before a
     # quantity drops, and qty عبوات qty unit multiplies
     # out (3 عبوات 500 مل = 1500 مل).
-    words = [re.sub(r"([^\d\W])\1{2,}", r"\1", w)
+    # candidate17 (attack V09): elongation collapse
+    # must not eat a Roman numeral (III is 3, not I).
+    words = [w if re.fullmatch(r"[IVXLCDM]{2,15}", w)
+             else re.sub(r"([^\d\W])\1{2,}", r"\1", w)
              for w in words]
     _syn = {
         "بيتزا": "pizza", "برجر": "burger",
@@ -17802,7 +17945,11 @@ def _item_name_key(name):
         # (XL = اكس لارج, XXL = 2 اكس لارج, BBQ =
         # باربكيو) is one menu reading.
         "xl": "xlarge", "xxl": "2xlarge",
-        "bbq": "باربكيو", "لارج": "large"}
+        "bbq": "باربكيو", "لارج": "large",
+        # candidate17 (attack V10): broken plural /
+        # collective shelf spellings (عصائر/عصير,
+        # بيض/بيضه) are one reading.
+        "عصاءر": "عصير", "بيض": "بيضه"}
     _pre = []
     _i = 0
     while _i < len(words):
@@ -17858,6 +18005,81 @@ def _item_name_key(name):
                         else str(float(_prod)))
             _i += 3
             continue
+        # candidate17 (attack V04): mixed-unit
+        # addition (1 لتر و500 مل = 1500 مل, 1 كجم
+        # و500 جم, 1 ساعه و30 دقيقه = 90 دقيقه) sums
+        # in the base unit when both units share it.
+        if re.fullmatch(r"\d+(?:\x01\d+)?", _w) \
+                and _nxt is not None \
+                and _nxt.lower() in _ITEM_UNITS \
+                and _i + 3 < len(words):
+            _w2 = words[_i + 2]
+            _m2 = re.fullmatch(r"و(\d+(?:\x01\d+)?)", _w2)
+            _u2 = words[_i + 3].lower()
+            if _m2 and _u2 in _ITEM_UNITS:
+                _f1, _b1 = _ITEM_UNITS[_nxt.lower()]
+                _f2, _b2 = _ITEM_UNITS[_u2]
+                if _b1 == _b2:
+                    _sum = Fraction(
+                        _w.replace("\x01", ".")) * _f1 \
+                        + Fraction(_m2.group(1).replace(
+                            "\x01", ".")) * _f2
+                    _pre.append("%d\x00%d" % (
+                        _sum.numerator, _sum.denominator))
+                    _pre.append(_b1)
+                    _i += 4
+                    continue
+        # candidate17 (attack V08): خمسين after the
+        # item noun with no unit following is the dual
+        # fraction 2/5 (كيك خمسين); before a unit or
+        # first it stays 50 (خمسين قطعه).
+        if _w == "خمسين" and _pre and (
+                _nxt is None
+                or _nxt.lower() not in _ITEM_UNITS):
+            _pre.append("2\x005"); _i += 1; continue
+        # candidate17 (attack V01): item-noun dual
+        # (كيكتين = 2 كيك, بيضتين = 2 بيض, عصيرين =
+        # 2 عصير).  The تين suffix is the dual marker;
+        # ين only on a known menu stem, and number
+        # words (تلاتين/عشرين) never split.
+        if _w not in _ITEM_NUM_WORDS:
+            _dual = None
+            if _w.endswith("تين") and len(_w) >= 5:
+                _dual = _w[:-3]
+            elif _w.endswith("ين") and _w[:-2] in (
+                    _ITEM_COMPOUND_WORDS):
+                _dual = _w[:-2]
+            if _dual:
+                _pre.extend(("2", _syn.get(_dual, _dual)))
+                _i += 1
+                continue
+            # candidate17 (attack V10): regular plural
+            # of a known menu noun (كيكات = كيك).
+            if _w.endswith("ات") and _w[:-2] in (
+                    _ITEM_COMPOUND_WORDS):
+                _pre.append(_syn.get(_w[:-2], _w[:-2]))
+                _i += 1
+                continue
+        # candidate17 (attack V09): ASCII Roman numeral
+        # in an item name (V/III/X قطعه = 5/3/10) --
+        # multi-letter Roman always, single letter
+        # only before a unit (L/M sizes stay).
+        _roman_ascii = {"I": 1, "V": 5, "X": 10,
+                        "L": 50, "C": 100, "D": 500,
+                        "M": 1000}
+        if re.fullmatch(r"[IVXLCDM]{2,15}", _w) or (
+                _w in _roman_ascii and _nxt is not None
+                and _nxt.lower() in _ITEM_UNITS):
+            _rv, _prev, _valid = 0, 0, True
+            for _ch in reversed(_w):
+                _cv = _roman_ascii[_ch]
+                if _cv < _prev:
+                    _rv -= _cv
+                else:
+                    _rv += _cv
+                    _prev = _cv
+            if 0 < _rv <= 100000:
+                _pre.append(str(_rv)); _i += 1; continue
         _tok = _syn.get(_w.lower(), _w)
         # candidate13 (attack Q07): a synonym root inside
         # a compound (فراخمشويه, كوكاكولا) folds like the
@@ -18400,9 +18622,17 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                 allow_legacy=allow_legacy)):
             return False
         if not allow_legacy:
-            _fp = sha256_hex(canonical(body))
-            _key = (quote["restaurant_pub"],
-                    quote["quote_id"])
+            # candidate17 (attacks V19/V20): the
+            # registry keys by quote_id ALONE (single-
+            # use consumption does too), so a second
+            # restaurant reusing the id is refused;
+            # the fingerprint excludes issued/expiry,
+            # so an honest reissue of the same quote
+            # under the same id stays valid.
+            _fp = sha256_hex(canonical({
+                k: v for k, v in body.items()
+                if k not in ("issued", "expiry")}))
+            _key = quote["quote_id"]
             with _QUOTE_ID_LOCK:
                 _now = now_s()
                 for _k in [k for k, (_f, _e)
@@ -18417,6 +18647,9 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                     while len(_QUOTE_ID_REGISTRY) >= 8192:
                         _QUOTE_ID_REGISTRY.pop(
                             next(iter(_QUOTE_ID_REGISTRY)))
+                    _QUOTE_ID_REGISTRY[_key] = (
+                        _fp, quote["expiry"])
+                elif quote["expiry"] > _old[1]:
                     _QUOTE_ID_REGISTRY[_key] = (
                         _fp, quote["expiry"])
         return True
