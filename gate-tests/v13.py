@@ -2598,7 +2598,20 @@ def _region_key(v):
                 "شمالي": "شمال", "جنوبي": "جنوب",
                 "شرقي": "شرق", "غربي": "غرب",
                 "north": "شمال", "south": "جنوب",
-                "east": "شرق", "west": "غرب"}
+                "east": "شرق", "west": "غرب",
+                # candidate18 (attack X17): compass
+                # abbreviations fold in the lookup key
+                # (ne = شمالشرق); _region_ok refuses the
+                # abbreviated spelling in a beacon, so
+                # one canonical region spelling stands.
+                "ne": "شمالشرق", "nw": "شمالغرب",
+                "se": "جنوبشرق", "sw": "جنوبغرب"}
+    # ش/ج before شرق/غرب is the شمال/جنوب abbreviation.
+    words = ["شمال" if w == "ش" and i + 1 < len(words)
+             and words[i + 1] in ("شرق", "غرب")
+             else "جنوب" if w == "ج" and i + 1 < len(words)
+             and words[i + 1] in ("شرق", "غرب") else w
+             for i, w in enumerate(words)]
     words = [_compass.get(w, w) for w in words]
     words = sorted(words, key=lambda w: w not in (
         "شمال", "جنوب", "شرق", "غرب"))
@@ -2783,7 +2796,14 @@ def _address_ok(v):
     # affix, not a building number.
     if any(w in ("بدروم", "ميزانين", "روف", "اخير",
                  "basement", "mezzanine", "roof",
-                 "رمز", "بريدي", "postal")
+                 "رمز", "بريدي", "postal",
+                 # candidate18 (attack X16): generic-noun
+                 # synonyms (طابق/برج/وحده for دور/عماره/
+                 # شقه) are a second fee-address spelling
+                 # -- refused; the canonical nouns stand.
+                 "طابق", "طوابق", "برج", "ابراج",
+                 "وحده", "وحدات", "tower", "towers",
+                 "unit", "units", "storey", "story")
            for w in _words):
         return False
     if any(re.fullmatch(r"\d{5,}", w) for w in _words):
@@ -2885,6 +2905,16 @@ def _region_ok(v):
     if any(w in ("محافظه", "منطقه", "مدينه", "مركز",
                  "city", "governorate", "district",
                  "province", "county")
+           for w in v.replace("-", " ").split()):
+        return False
+    # candidate18 (attack X17): compass abbreviations
+    # (ne/nw/se/sw, ش شرق) are a second accepted
+    # discovery spelling -- refused in a beacon like
+    # the alias spellings above; the full compass word
+    # (or شمالشرق compound) is canonical.
+    if any(w in ("ne", "nw", "se", "sw", "nne", "nnw",
+                 "ene", "ese", "sse", "ssw", "wsw", "wnw",
+                 "n", "s", "e", "w", "ش", "ج", "غ", "ق")
            for w in v.replace("-", " ").split()):
         return False
     _compact = v.replace("-", "").replace(" ", "")
@@ -3209,7 +3239,12 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
             # candidate17 (attack V16): control-plane
             # ports (Kubernetes API/kubelet, Consul,
             # Vault, RDP, VNC) join the list.
-            3389, 5900, 6443, 8200, 8500, 10250):
+            3389, 5900, 6443, 8200, 8500, 10250,
+            # candidate18 (attack X18): messaging
+            # service ports (Kafka/NATS/MQTT/ActiveMQ/
+            # epmd/XMPP/AMQP-TLS) join the list.
+            1883, 4222, 4369, 5222, 5269, 5671, 8883,
+            9092, 61613, 61614, 61616):
         # candidate16 (attack S16): Cassandra/CouchDB/
         # Neo4j/InfluxDB/Prometheus/ZooKeeper and kin
         # join the R15 service-port list (a list, so
@@ -3470,6 +3505,22 @@ def _strict_json(raw: bytes):
     _token_cap = max(16384, len(raw) // 6)
     _raw = bytes(raw)
     _quotes = _raw.count(b'"')
+    # candidate18 (attack X19): string tokens are nodes
+    # too -- 250k short strings hit the node cap, but
+    # the exact outside-string extraction paid ~11x the
+    # parse to prove it.  Unescaped quotes are at least
+    # quotes minus backslash-quote pairs (an escaped
+    # quote always carries that pair; a delimiter after
+    # an escaped backslash only makes the bound more
+    # conservative), so a lower bound over twice the
+    # cap refuses at C count speed.  A document that
+    # many string tokens already broke the separator
+    # cap below (grammar puts a separator between
+    # tokens), so no previously-accepted document is
+    # refused here.
+    if _quotes > 2 * (_token_cap + 1) and _quotes \
+            - _raw.count(b'\\"') > 2 * (_token_cap + 1):
+        raise ValueError("json too many nodes")
     _outside = None
     if _quotes <= 4096:
         _outside = _json_outside_strings(_raw)
@@ -14081,6 +14132,36 @@ class Phone:
         # peers out of the candidate window entirely.
         candidates = list(peer_beacons)[:2048]
         secrets.SystemRandom().shuffle(candidates)
+        # candidate18 (attack round3 X04): forged
+        # variants of ONE peer identity (same pub, seq
+        # inflated, addr swapped, sig invalid) filled
+        # the shuffled list 1021/1024 and spent the
+        # whole 128-verify budget before an honest peer
+        # was reached.  Verify round-robin by pub: every
+        # identity gets its first attempt before any
+        # identity gets a second, so one poisoned
+        # identity cannot starve the others.  Distinct
+        # sybil identities still spend one attempt each
+        # (they are indistinguishable from honest peers
+        # before verification); the budget is unchanged.
+        _groups = {}
+        for _idx, _b in enumerate(candidates):
+            _k = _b.get("pub") if isinstance(_b, dict) \
+                and isinstance(_b.get("pub"), str) \
+                else ("__idx__", _idx)
+            _groups.setdefault(_k, []).append(_b)
+        _queues = list(_groups.values())
+        _pos = [0] * len(_queues)
+        candidates = []
+        while True:
+            _moved = False
+            for _qi, _q in enumerate(_queues):
+                if _pos[_qi] < len(_q):
+                    candidates.append(_q[_pos[_qi]])
+                    _pos[_qi] += 1
+                    _moved = True
+            if not _moved:
+                break
         # Cheap structural checks scan every candidate; only
         # structurally plausible beacons spend the 128-signature
         # verify budget, so cheap junk cannot crowd genuine peers
@@ -17518,7 +17599,45 @@ for _aliases, _factor, _base in (
         (("واط", "watt", "watts", "w"),
          Fraction(1), "واط"),
         (("كيلوواط", "kilowatt", "kilowatts", "kw"),
-         Fraction(1000), "واط")):
+         Fraction(1000), "واط"),
+        # candidate18 (attacks X03/X04/X05/X06):
+        # Egyptian traditional measures (1 فدان =
+        # 24 قيراط, 1 اردب = 12 كيله = 96 قدح), data
+        # units on the binary ladder (8 بت = 1 بايت,
+        # 1024 بايت = 1 كيلوبايت), Gulf currency
+        # subunits (100 هلله = 1 ريال, 100 فلس =
+        # 1 درهم, 1000 بيسه = 1 ريال) and the spelled
+        # currencies the $/€/£/¥/₹ symbols fold to.
+        (("فدان", "فدادين"), Fraction(24), "قيراط"),
+        (("قيراط", "قراريط"), Fraction(1), "قيراط"),
+        (("اردب", "ارادب"), Fraction(96), "قدح"),
+        (("كيله",), Fraction(8), "قدح"),
+        (("قدح", "اقداح"), Fraction(1), "قدح"),
+        (("بت", "بتات", "bit", "bits"),
+         Fraction(1), "بت"),
+        (("بايت", "byte", "bytes"), Fraction(8), "بت"),
+        (("كيلوبايت", "kilobyte", "kilobytes", "kb"),
+         Fraction(8192), "بت"),
+        (("ميجابايت", "megabyte", "megabytes", "mb"),
+         Fraction(8388608), "بت"),
+        (("جيجابايت", "gigabyte", "gigabytes", "gb"),
+         Fraction(8589934592), "بت"),
+        (("تيرابايت", "terabyte", "terabytes", "tb"),
+         Fraction(8796093022208), "بت"),
+        (("كيلوبت", "kilobit", "kilobits"),
+         Fraction(1024), "بت"),
+        (("ميجابت", "megabit", "megabits"),
+         Fraction(1048576), "بت"),
+        (("هلله",), Fraction(1, 100), "ريال"),
+        (("بيسه",), Fraction(1, 1000), "ريال"),
+        (("ريال",), Fraction(1), "ريال"),
+        (("فلس",), Fraction(1, 100), "درهم"),
+        (("درهم", "دراهم"), Fraction(1), "درهم"),
+        (("يورو", "euro", "euros", "eur"),
+         Fraction(1), "يورو"),
+        (("ين", "yen", "jpy"), Fraction(1), "ين"),
+        (("روبيه", "rupee", "rupees", "inr"),
+         Fraction(1), "روبيه")):
     for _alias in _aliases:
         _ITEM_UNITS[_alias] = (_factor, _base)
 _ITEM_PLURAL_SKIP = {"\u0632\u0648\u062c", "\u062c\u0648\u0632",
@@ -17645,6 +17764,141 @@ def _item_name_key(name):
     name = name.replace("㎡", " متر مربع ") \
         .replace("㎥", " متر مكعب ") \
         .replace("㏄", " مل ")
+    # candidate18 (attacks X01/X02/X06/X11/X13/X14):
+    # tanwin-fath alef is not a letter (كيكًا = كيك;
+    # the mark alone drops later, its alef stayed);
+    # currency symbols are the spelled currency
+    # ($1 = 1 دولار, €1 = 1 يورو, £1 = 1 جنيه
+    # استرليني); a fraction of a fraction multiplies
+    # (نصف النصف = ربع, ربع الربع = 1/16); per-mille
+    # and basis points are fractions (500‰ = نصف,
+    # 5000 bps = نصف); ضعف/أضعاف multiply (ضعف 3 =
+    # 6, 3 اضعاف 2 = 6); a quotient speed converts
+    # (60 كم/ساعه = 1 كم/دقيقه = 100000 سم/دقيقه,
+    # carried as a protected fraction + سرعه token).
+    name = name.replace("\u064b\u0627", "") \
+        .replace("\u0627\u064b", "")
+    for _sym, _cur in (("$", "دولار"), ("€", "يورو"),
+                       ("£", "جنيه استرليني"),
+                       ("¥", "ين"), ("₹", "روبيه")):
+        name = re.sub(re.escape(_sym)
+                      + r"\s*(\d+(?:\.\d+)?)",
+                      r"\1 " + _cur, name)
+        name = re.sub(r"(\d+(?:\.\d+)?)\s*"
+                      + re.escape(_sym),
+                      r"\1 " + _cur, name)
+        name = name.replace(_sym, " " + _cur + " ")
+    _frac_words = {"نصف": Fraction(1, 2),
+                   "نص": Fraction(1, 2),
+                   "ربع": Fraction(1, 4),
+                   "ثلث": Fraction(1, 3),
+                   "تلت": Fraction(1, 3),
+                   "سدس": Fraction(1, 6),
+                   "ثمن": Fraction(1, 8),
+                   "تمن": Fraction(1, 8),
+                   "تلتين": Fraction(2, 3),
+                   "ثلثين": Fraction(2, 3),
+                   "ربعين": Fraction(1, 2)}
+    _frac_alt = "|".join(sorted(_frac_words,
+                                key=len, reverse=True))
+
+    def _nested_frac(m):
+        _f = _frac_words[m.group(1)] \
+            * _frac_words[m.group(2)]
+        return " %d\x00%d " % (_f.numerator,
+                                _f.denominator)
+    for _ in range(4):
+        _folded = re.sub(
+            r"(?<!\S)(" + _frac_alt + r")\s+ال("
+            + _frac_alt + r")(?![\u0600-\u06ff])",
+            _nested_frac, name)
+        if _folded == name:
+            break
+        name = _folded
+
+    def _scale_fold(divisor):
+        def _fold(m):
+            _f = Fraction(m.group(1)) / divisor
+            return " %d\x00%d " % (_f.numerator,
+                                    _f.denominator)
+        return _fold
+    name = re.sub(
+        r"(\d+(?:\.\d+)?)\s*(?:‰|بالالف|بالألف"
+        r"|في الالف|في الألف|per mille|permille)"
+        r"(?![\w])", _scale_fold(1000), name)
+    name = re.sub(
+        r"(\d+(?:\.\d+)?)\s*(?:bps|basis points"
+        r"|نقطه اساس|نقاط اساس|نقطة اساس|نقاط الأساس)"
+        r"(?![a-zA-Z])", _scale_fold(10000), name)
+    name = re.sub(
+        r"(\d{1,9})\s+(?:اضعاف|أضعاف)\s+(\d{1,9})",
+        lambda m: str(int(m.group(1))
+                      * int(m.group(2))), name)
+    name = re.sub(
+        r"(?<!\S)(?:ضعفين|ضعف)\s+(\d{1,9})",
+        lambda m: str(2 * int(m.group(1))), name)
+    _len_units = {"كم": Fraction(100000),
+                  "كيلومتر": Fraction(100000),
+                  "متر": Fraction(100),
+                  "سم": Fraction(1),
+                  "مم": Fraction(1, 10),
+                  "ميل": Fraction(1609344, 10),
+                  "يارده": Fraction(9144, 100),
+                  "ياردة": Fraction(9144, 100),
+                  "قدم": Fraction(3048, 100),
+                  "بوصه": Fraction(254, 100),
+                  "بوصة": Fraction(254, 100),
+                  "km": Fraction(100000),
+                  "m": Fraction(100), "cm": Fraction(1),
+                  "mm": Fraction(1, 10),
+                  "mile": Fraction(1609344, 10),
+                  "miles": Fraction(1609344, 10),
+                  "yard": Fraction(9144, 100),
+                  "yards": Fraction(9144, 100),
+                  "foot": Fraction(3048, 100),
+                  "feet": Fraction(3048, 100),
+                  "inch": Fraction(254, 100),
+                  "inches": Fraction(254, 100)}
+    _time_units = {"ساعه": Fraction(60),
+                   "ساعة": Fraction(60),
+                   "ساعات": Fraction(60),
+                   "دقيقه": Fraction(1),
+                   "دقيقة": Fraction(1),
+                   "دقائق": Fraction(1),
+                   "ثانيه": Fraction(1, 60),
+                   "ثانية": Fraction(1, 60),
+                   "ثواني": Fraction(1, 60),
+                   "يوم": Fraction(1440),
+                   "ايام": Fraction(1440),
+                   "hour": Fraction(60),
+                   "hours": Fraction(60),
+                   "hr": Fraction(60), "hrs": Fraction(60),
+                   "h": Fraction(60),
+                   "minute": Fraction(1),
+                   "minutes": Fraction(1),
+                   "min": Fraction(1),
+                   "second": Fraction(1, 60),
+                   "seconds": Fraction(1, 60),
+                   "sec": Fraction(1, 60),
+                   "s": Fraction(1, 60),
+                   "day": Fraction(1440),
+                   "days": Fraction(1440)}
+
+    def _speed_fold(m):
+        _v = Fraction(m.group(1)) \
+            * _len_units[m.group(2).lower()] \
+            / _time_units[m.group(3).lower()]
+        return " %d\x00%d سرعه " % (_v.numerator,
+                                     _v.denominator)
+    name = re.sub(
+        r"(\d+(?:\.\d+)?)\s*("
+        + "|".join(sorted(_len_units, key=len,
+                          reverse=True))
+        + r")\s*/\s*("
+        + "|".join(sorted(_time_units, key=len,
+                          reverse=True))
+        + r")(?![\w\u0600-\u06ff])",
+        _speed_fold, name, flags=re.I)
     # candidate17 (attacks V02/V03/V06): spoken
     # arithmetic and Kelvin are quantities too
     # (2 في 3 = 6, 6 على 2 = 3, 2 زائد 3 = 5;
@@ -17715,6 +17969,11 @@ def _item_name_key(name):
         if _folded == name:
             break
         name = _folded
+    # candidate18 (attack X10): a unary plus before a
+    # quantity is not a second size (+2 قطعه = 2 قطعه);
+    # binary addition already folded above, and a plus
+    # glued to a word (بيبسي+, c++) stays distinguishing.
+    name = re.sub(r"(?<![\d\w+])\+\s*(?=\d)", "", name)
     # candidate16 (attacks S01/S03/S04/S05/S07): the
     # remaining arithmetic/unit spellings are quantities
     # too.  Clock H:MM is minutes (1:30 ساعه = 90
@@ -17749,13 +18008,13 @@ def _item_name_key(name):
             _f.numerator, _f.denominator)
     name = re.sub(
         r"(-?\d+(?:\.\d+)?)\s*(?:درجه\s*)?"
-        r"(?:مئويه|مئوية|سيلزيوس|celsius|°c|℃)",
+        r"(?:مئويه|مئوية|سيلزيوس|celsius|°[cC]|℃)",
         _temp_c_fold, name)
     name = re.sub(r"(-?\d+(?:\.\d+)?)c(?![a-zA-Z])",
                   _temp_c_fold, name)
     name = re.sub(
         r"(-?\d+(?:\.\d+)?)\s*"
-        r"(?:فهرنهايت|fahrenheit|°f|℉)",
+        r"(?:فهرنهايت|fahrenheit|°[fF]|℉)",
         r" \1 فهرنهايت ", name)
     name = re.sub(r"(-?\d+(?:\.\d+)?)f(?![a-zA-Z])",
                   r" \1 فهرنهايت ", name)
@@ -17931,7 +18190,27 @@ def _item_name_key(name):
         "بيبسي": "pepsi", "شاورما": "shawarma",
         "كشري": "koshari", "فلافل": "falafel",
         "طعميه": "falafel", "فراخ": "دجاج",
-        "عيش": "خبز", "مقليه": "محمره",
+        "عيش": "خبز", "مقليه": "مقلي",
+        "محمره": "مقلي", "محمر": "مقلي",
+        # candidate18 (attack X12): gender-agreement
+        # adjectives are one reading (مشوي/مشويه,
+        # مقلي/مقليه, حار/حاره).
+        "مشويه": "مشوي", "حاره": "حار",
+        "بارده": "بارد", "سخنه": "سخن",
+        "ساخنه": "ساخن", "طازجه": "طازج",
+        "حلوه": "حلو", "مالحه": "مالح",
+        "لذيذه": "لذيذ",
+        # candidate18 (attack X08): Franco/Arabizi
+        # menu spellings (3asir/keek/farah) fold to
+        # the Arabic reading; a lexicon, not a general
+        # transliterator.
+        "3asir": "عصير", "burtu2al": "برتقال",
+        "borto2al": "برتقال", "burtuqal": "برتقال",
+        "keek": "كيك", "cake": "كيك",
+        "farah": "دجاج", "farakh": "دجاج",
+        "mashweya": "مشوي", "mashweyya": "مشوي",
+        "mashwiya": "مشوي", "mashwi": "مشوي",
+        "mashwy": "مشوي",
         "كبير": "large", "كبيره": "large",
         "صغير": "small", "صغيره": "small",
         "وسط": "medium", "متوسط": "medium",
@@ -17963,6 +18242,18 @@ def _item_name_key(name):
             _pre.append("xlarge"); _i += 2; continue
         if _w in ("درجه", "درجات", "degree", "degrees"):
             _i += 1; continue
+        # candidate18 (attack X09): unit before the
+        # number is the same quantity (مل 500 =
+        # 500 مل, قطعه 2 = 2 قطعه, كيلو 2 = 2 كيلو).
+        if _w.lower() in _ITEM_UNITS and len(_w) >= 2 \
+                and _nxt is not None and (
+                    re.fullmatch(
+                        r"\d+(?:\x01\d+)?(?:\x00\d+)?",
+                        _nxt)
+                    or _nxt.lower() in _ITEM_NUM_WORDS):
+            _pre.extend((_nxt, _w))
+            _i += 2
+            continue
         if _w in ("معلقه", "ملعقه") and _nxt in (
                 "كبيره", "كبير", "صغيره", "صغير"):
             _pre.extend(("15" if _nxt.startswith("كبير")
@@ -18091,7 +18382,11 @@ def _item_name_key(name):
                               ("سوشي", "sushi"),
                               ("شاورما", "shawarma")):
             _tok = _tok.replace(_root, _canon)
-        _pre.extend(_segment_compound(_tok))
+        # candidate18 (attack X12): compound parts fold
+        # through the same synonym/gender map as spaced
+        # tokens (فراخمشويه = فراخ مشوي).
+        _pre.extend(_syn.get(_p.lower(), _p)
+                    for _p in _segment_compound(_tok))
         _i += 1
     # candidate15 (attack R06): a repeated token
     # (كيك كيك/عصير عصير) is the same reading once.
@@ -18537,7 +18832,19 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                 or ("address" in quote and (
                     not _is_str(quote["address"], 1, 512)
                     or (not allow_legacy
-                        and not _address_ok(quote["address"]))
+                        and not _address_ok(quote["address"])
+                        # candidate18 (attack X20): an
+                        # orthography-variant spelling
+                        # (الجمهورية for الجمهوريه) may
+                        # reissue an already-registered
+                        # quote (registry check below);
+                        # a fresh quote still needs the
+                        # canonical spelling, so the
+                        # one-canonical-address rule for
+                        # issuance is unchanged.
+                        and not _address_ok(
+                            _orthography_fold(
+                                quote["address"])))
                     # candidate11-r1 (attack N09): the fee
                     # address binds after orthography folding
                     # (legacy spellings included), so one
@@ -18629,9 +18936,27 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
             # the fingerprint excludes issued/expiry,
             # so an honest reissue of the same quote
             # under the same id stays valid.
-            _fp = sha256_hex(canonical({
-                k: v for k, v in body.items()
-                if k not in ("issued", "expiry")}))
+            # candidate18 (attack X20): the fingerprint
+            # folds what the money reading folds -- the
+            # address orthographically and item names by
+            # their comparison key -- so reissuing the
+            # same quote as الجمهورية/الكيك is the same
+            # quote, not a second one.  Money, parties
+            # and quantities still pin exactly.
+            _fp_body = {k: v for k, v in body.items()
+                        if k not in ("issued", "expiry")}
+            if isinstance(_fp_body.get("address"), str):
+                _fp_body["address"] = _orthography_fold(
+                    _fp_body["address"])
+            if isinstance(_fp_body.get("items"), list):
+                _fp_body["items"] = [
+                    {**_it, "name": _item_name_key(
+                        _it["name"])}
+                    if isinstance(_it, dict)
+                    and isinstance(_it.get("name"), str)
+                    else _it
+                    for _it in _fp_body["items"]]
+            _fp = sha256_hex(canonical(_fp_body))
             _key = quote["quote_id"]
             with _QUOTE_ID_LOCK:
                 _now = now_s()
@@ -18642,6 +18967,12 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                     _QUOTE_ID_REGISTRY.pop(_k, None)
                 _old = _QUOTE_ID_REGISTRY.get(_key)
                 if _old is not None and _old[0] != _fp:
+                    return False
+                if _old is None and "address" in quote \
+                        and not _address_ok(
+                            quote["address"]):
+                    # fresh issuance in a variant spelling
+                    # stays refused (see X20 note above)
                     return False
                 if _old is None:
                     while len(_QUOTE_ID_REGISTRY) >= 8192:
@@ -18720,7 +19051,24 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
                 not _is_str(order["address"],
                             0 if allow_legacy else 1, 512)
                 or (not allow_legacy
-                    and not _address_ok(order["address"]))):
+                    and not _address_ok(order["address"])
+                    # candidate18 (attack X20): the order
+                    # side of a quote-bound reissue may
+                    # carry the fold-equal spelling; the
+                    # quote already validated above and
+                    # binds the folded address, so the fee
+                    # cannot split.  A quoteless variant
+                    # address stays refused.
+                    and not (
+                        "quote" in order
+                        and isinstance(order["quote"], dict)
+                        and _orthography_fold(
+                            order["address"])
+                        == _orthography_fold(
+                            order["quote"].get("address")
+                            or "")
+                        and _address_ok(_orthography_fold(
+                            order["address"]))))):
             return False
         # candidate8 (attack K08): crid is an idempotency key;
         # trailing space / uppercase / en-dash spellings must
