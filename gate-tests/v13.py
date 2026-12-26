@@ -2277,7 +2277,14 @@ def _canonical_check(obj, depth=0, budget=None):
             raise ValueError("canonical: int out of range")
         return False
     if type(obj) is str:
-        if len(obj) > MAX_MSG:
+        # candidate11-r1 (attack N13): the per-string cap is
+        # tied to the caller's budget -- signing keeps
+        # MAX_MSG, the durable-state budget (byte cap
+        # MAX_STATE_BYTES) admits a state field up to that
+        # cap; the escaped-length byte budget below still
+        # bounds total output, so no amplification opens.
+        _str_cap = budget[2] if len(budget) > 2 else MAX_MSG
+        if len(obj) > _str_cap:
             raise ValueError("canonical: string too large")
         if len(budget) > 1:
             # candidate10 (attack M15): budget the ESCAPED
@@ -2328,8 +2335,10 @@ def canonical(obj, budget_nodes=100000) -> bytes:
         raise ValueError("canonical: bad budget")
     _byte_cap = 2 * MAX_MSG if budget_nodes <= 100000 \
         else MAX_STATE_BYTES
+    _str_cap = MAX_MSG if _byte_cap <= 2 * MAX_MSG \
+        else _byte_cap
     _needs_utf16 = _canonical_check(
-        obj, budget=[budget_nodes, _byte_cap])
+        obj, budget=[budget_nodes, _byte_cap, _str_cap])
     if not _needs_utf16:
         return json.dumps(obj, sort_keys=True,
                           separators=(",", ":"),
@@ -2478,13 +2487,68 @@ def _canonical_ws_ok(v):
     return type(v) is str and v == " ".join(v.split())
 
 
+# candidate11-r1 (attacks N08/N09): Arabic orthographic
+# variants fold to one canonical spelling (\u0629/\u0647,
+# \u0649/\u064a, hamza carriers, alef forms, tatweel,
+# Persian/Urdu keyboard letters) -- the folded form is the
+# only accepted spelling for label/address/region, exactly
+# as the item-name key folds them for prices.
+_ORTHOGRAPHY_FOLD = {
+    "\u0629": "\u0647", "\u0649": "\u064a",
+    "\u0623": "\u0627", "\u0625": "\u0627",
+    "\u0622": "\u0627", "\u0671": "\u0627",
+    "\u0624": "\u0621", "\u0626": "\u0621",
+    "\u0640": "", "\u06c3": "\u0647", "\u06be": "\u0647",
+    "\u06c1": "\u0647", "\u06cc": "\u064a",
+    "\u06d2": "\u064a", "\u06a9": "\u0643",
+    "\u06af": "\u0643", "\u067e": "\u0628",
+    "\u0686": "\u062c", "\u0698": "\u0632",
+    "\u06a2": "\u0641", "\u06a3": "\u0641",
+    "\u06a4": "\u0641", "\u06a5": "\u0641",
+    "\u06a6": "\u0642", "\u06a7": "\u0642",
+}
+
+
+def _orthography_fold(v):
+    return "".join(_ORTHOGRAPHY_FOLD.get(ch, ch) for ch in v)
+
+
+def _region_key(v):
+    """Discovery comparison key for a region: casefold
+    (\u00df -> ss, \u0130 -> i + combining dot, marks then
+    dropped), Latin ligature/stroke letters and Arabic
+    orthography/article folded -- stra\u00dfe/strasse and
+    \u0130stanbul/istanbul are one discovery region even
+    though both spellings are accepted (attack N20)."""
+    if type(v) is not str:
+        return None
+    key = _orthography_fold(v.casefold())
+    key = "".join(ch for ch in key
+                  if unicodedata.category(ch)[0] != "M")
+    for _a, _b in (("\u0153", "oe"), ("\u00e6", "ae"),
+                   ("\u0142", "l"), ("\u00f8", "o"),
+                   ("\u0111", "d"), ("\u00f0", "d"),
+                   ("\u00fe", "th")):
+        key = key.replace(_a, _b)
+    words = [w[2:] if len(w) >= 5
+             and w.startswith("\u0627\u0644") else w
+             for w in key.split()]
+    return " ".join(words)
+
+
 def _canonical_text_ok(v):
     """candidate10 (attack M13): one canonical spelling for
     label/address -- NFC-stable (cafe\u0301 decomposed is a
     second identity for cafe\u00e9) and ASCII digits only
-    (Arabic-Indic/fullwidth digits split the fee address)."""
+    (Arabic-Indic/fullwidth digits split the fee address).
+    candidate11-r1 (attacks N06/N09): NFKC-stable, not just
+    NFC (fullwidth \uff50\uff48\uff4f\uff4e\uff45 and Arabic
+    presentation forms minted a second label/fee address),
+    and orthography-fold-stable (\u0627\u0644\u062c\u0645\u0647\u0648\u0631\u064a\u0629 /
+    \u0627\u0644\u062c\u0645\u0647\u0648\u0631\u064a\u0647 are one fee address)."""
     return type(v) is str \
-        and v == unicodedata.normalize("NFC", v) \
+        and v == unicodedata.normalize("NFKC", v) \
+        and v == _orthography_fold(v) \
         and not any(unicodedata.category(ch)[0] == "N"
                     and ch not in "0123456789" for ch in v)
 
@@ -2501,12 +2565,39 @@ def _region_ok(v):
     (Arabic presentation forms, fullwidth Latin) and
     non-ASCII digit scripts split discovery the same way --
     region must be NFKC-stable with ASCII digits only."""
-    return _is_str(v, 1, 64) and _display_text_ok(v) \
-        and _canonical_ws_ok(v) and v == v.casefold() \
-        and v == unicodedata.normalize("NFKC", v) \
-        and _canonical_text_ok(v) \
-        and not any(unicodedata.category(ch)[0] == "M"
-                    for ch in v)
+    # candidate11-r1 (attacks N07/N08/N20): punctuation
+    # separators mint distinct discovery keys for one region
+    # (\u0628\u0646\u064a-\u0633\u0648\u064a\u0641 / \u0628\u0646\u064a_\u0633\u0648\u064a\u0641 /
+    # \u0627\u0644\u0634\u0631\u0642.) -- only single spaces separate
+    # words, plus a hyphen flanked by ASCII alphanumerics
+    # (the gate/product spelling beni-suef).  A bare
+    # compass word (\u0634\u0631\u0642) is not the canonical
+    # region \u0627\u0644\u0634\u0631\u0642.  Casefold-stability is
+    # dropped for \u00df/\u0130 (stra\u00dfe/\u0130stanbul were
+    # dead regions, attack N20): uppercase is still refused
+    # except \u0130, and _region_key folds both spellings
+    # to one discovery key at every comparison site.
+    if not (_is_str(v, 1, 64) and _display_text_ok(v)
+            and _canonical_ws_ok(v)
+            and _canonical_text_ok(v)
+            and not any(unicodedata.category(ch)[0] == "M"
+                        for ch in v)
+            and not any(ch.isupper() and ch != "\u0130"
+                        for ch in v)):
+        return False
+    if v in ("\u0634\u0631\u0642", "\u063a\u0631\u0628",
+             "\u0634\u0645\u0627\u0644", "\u062c\u0646\u0648\u0628",
+             "\u0648\u0633\u0637"):
+        return False
+    for _i, ch in enumerate(v):
+        if unicodedata.category(ch)[0] in "PS":
+            if ch != "-" or _i == 0 or _i + 1 >= len(v) \
+                    or not (v[_i - 1].isascii()
+                            and v[_i - 1].isalnum()) \
+                    or not (v[_i + 1].isascii()
+                            and v[_i + 1].isalnum()):
+                return False
+    return True
 
 
 def _is_hex(v, n):
@@ -2605,9 +2696,17 @@ def sign_body(key, body):
 def verify_body(pub_b64, body, sig_b64, allow_legacy=False):
     """Verify a protocol body; wrong/missing/future proto, unknown
     type, or a signature made for another type/version all fail."""
+    # candidate11-r1 (attack N15): a shape-invalid body
+    # (float field, bad proto/type) answered in ~0.01ms
+    # while a signature-invalid one paid the >=18ms verify
+    # floor -- the timing oracle the floor exists to close.
+    # The shape-refusal path pays the same floor; the
+    # honest path is unchanged (verify floors itself).
+    _t0 = time.perf_counter()
     try:
         data = _signed_bytes(body, allow_legacy=allow_legacy)
     except _EXPECTED_ERRORS:
+        _verify_floor_delay(_t0)
         return False
     return verify(pub_b64, data, sig_b64)
 
@@ -2674,9 +2773,23 @@ def _normalize_paired_addrs(paired_addrs):
         return frozenset()
     hosts = set()
     for entry in paired_addrs:
-        host = entry[0] if isinstance(entry, (list, tuple)) else entry
-        if not isinstance(host, str):
+        # candidate11-r1 (attack N17): shape-check the entry
+        # before indexing -- an empty entry escaped as
+        # IndexError, not the documented ValueError.
+        if isinstance(entry, (list, tuple)):
+            if len(entry) == 0:
+                raise ValueError("bad paired_addrs")
+            host = entry[0]
+        else:
+            host = entry
+        if type(host) is not str:
             raise ValueError("bad paired_addrs")
+        if "%" in host:
+            _base, _, _zone = host.partition("%")
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,16}", _zone) \
+                    or not ipaddress.ip_address(
+                        _base).is_link_local:
+                raise ValueError("bad paired_addrs zone")
         _ip = ipaddress.ip_address(host)  # raises unless literal
         # candidate7 (attack A17): paired identity is the IP,
         # not its spelling -- expanded/mapped/uppercase forms
@@ -2721,9 +2834,30 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
     if not (isinstance(addr, (list, tuple)) and len(addr) == 2):
         return False
     host, port = addr
-    if not _is_int(port, min_port, 65535) or not isinstance(host, str) \
-            or len(host) > 45 or "%" in host:
+    # candidate11-r1 (attack N18): exact types, as canonical
+    # enforces -- an IntEnum port / str-subclass host passed
+    # isinstance here but a signed beacon carrying either
+    # was refused; the two gates must agree.
+    if type(port) is not int or not (min_port <= port <= 65535) \
+            or type(host) is not str or len(host) > 64:
         return False
+    if "%" in host:
+        # candidate11-r1 (attack N17): a link-local host with
+        # a zone id is usable ONLY when that exact
+        # host%zone was explicitly paired (pairing is the
+        # trust decision); every unpaired %-host stays
+        # refused, as before.
+        _base, _, _zone = host.partition("%")
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,16}", _zone):
+            return False
+        try:
+            _ip = ipaddress.ip_address(_base)
+        except ValueError:
+            return False
+        if not _ip.is_link_local:
+            return False
+        return "%s%%%s" % (_ip, _zone) in {
+            str(h) for h in paired_hosts}
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -2834,6 +2968,12 @@ def _host_group(addr):
         return str(addr[0]) if isinstance(addr, (list, tuple)) and addr else "?"
 
 
+_JSON_NON_STRUCTURAL = bytes(
+    _b for _b in range(256) if _b not in b"{}[],:")
+_JSON_TOKEN_RE = re.compile(
+    rb'"(?:[^"\\]++|\\.)*+"|[{}\[\],:]')
+
+
 def _strict_json(raw: bytes):
     # Depth pre-scan (string/escape aware): deeply nested JSON within
     # the byte cap must be a clean ValueError, never a RecursionError
@@ -2841,7 +2981,6 @@ def _strict_json(raw: bytes):
     if type(raw) not in (bytes, bytearray) or len(raw) > MAX_STATE_BYTES:
         raise ValueError("bad json input")
     if True:
-        depth, in_str, esc = 0, False, False
         # candidate10 (attack M16): node/token cap in the
         # pre-scan -- separators (`,`/`:` outside strings)
         # bound element/entry count before json.loads can
@@ -2849,34 +2988,38 @@ def _strict_json(raw: bytes):
         # Legit protocol/state JSON runs >=~8 bytes/token
         # (long keys, hashes, padded orders); dense literal
         # lists run 4.  Floor keeps small documents free.
-        _tokens = 0
+        # candidate11-r1 (attack N14): the exact scan is no
+        # longer a Python per-byte loop (a 4MB string
+        # document cost ~20x the parse itself).  One C-speed
+        # translate keeps only structural bytes -- an upper
+        # bound including string contents: opens <= 64 makes
+        # the depth cap unreachable and separators under the
+        # token cap makes exact counting unnecessary, so
+        # ordinary documents skip the scan entirely.  Only a
+        # structurally dense document pays the exact scan,
+        # a C regex over string/structural tokens (duplicate
+        # keys and depth are still caught exactly: dupes by
+        # object_pairs_hook below, depth/tokens here).
         _token_cap = max(16384, len(raw) // 6)
-        # C-speed upper bound (separators inside strings
-        # included): under the cap, exact counting in the
-        # Python pre-scan loop is skipped entirely.
-        if bytes(raw).count(b",") + bytes(raw).count(b":") \
-                <= _token_cap:
-            _token_cap = None
-        for byte in bytes(raw):
-            if in_str:
-                if esc:
-                    esc = False
-                elif byte == 0x5C:          # backslash
-                    esc = True
-                elif byte == 0x22:          # quote
-                    in_str = False
-            elif byte == 0x22:
-                in_str = True
-            elif byte in (0x7B, 0x5B):      # { [
-                depth += 1
-                if depth > 64:
-                    raise ValueError("json too deeply nested")
-            elif byte in (0x7D, 0x5D):      # } ]
-                depth -= 1
-            elif byte in (0x2C, 0x3A) and _token_cap is not None:
-                _tokens += 1
-                if _tokens > _token_cap:
-                    raise ValueError("json too many nodes")
+        _structural = bytes(raw).translate(
+            None, delete=_JSON_NON_STRUCTURAL)
+        if _structural.count(b"{") + _structural.count(b"[") > 64 \
+                or _structural.count(b",") \
+                + _structural.count(b":") > _token_cap:
+            depth = _tokens = 0
+            for _m in _JSON_TOKEN_RE.finditer(bytes(raw)):
+                _tok = _m.group()
+                if _tok == b"{" or _tok == b"[":
+                    depth += 1
+                    if depth > 64:
+                        raise ValueError("json too deeply nested")
+                elif _tok == b"}" or _tok == b"]":
+                    depth -= 1
+                elif _tok == b"," or _tok == b":":
+                    _tokens += 1
+                    if _tokens > _token_cap:
+                        raise ValueError("json too many nodes")
+                # else: a whole string token, skipped
     def no_dupes(pairs):
         obj = {}
         for k, v in pairs:
@@ -4453,12 +4596,19 @@ def beacon_ok(b, addr_mode="simulation", paired_hosts=()):
     the customer must pin the expected restaurant key from the registry/
     menu out of band -- a beacon alone never proves 'this is restaurant X'.
     """
+    _t0 = time.perf_counter()
     try:
         if not _beacon_shape_ok(b, addr_mode, paired_hosts):
+            # candidate11-r1 (attack N15): shape refusal pays
+            # the verify floor too (see verify_body); bulk
+            # internal scans prefilter with _beacon_shape_ok
+            # and never pay it per junk beacon.
+            _verify_floor_delay(_t0)
             return False
         body = {k: v for k, v in b.items() if k != "sig"}
         return verify_body(b["pub"], body, b["sig"])
     except _EXPECTED_ERRORS:
+        _verify_floor_delay(_t0)
         return False
 
 
@@ -4715,14 +4865,25 @@ class MeetingPoint:
                 _kfd = _open_private(state_path + ".key",
                                      os.O_RDWR)
                 try:
-                    _kraw = os.read(_kfd, 64)
+                    # candidate11-r3 (attack round3 N19): the
+                    # .key must be exactly 32 bytes.  Read one
+                    # extra byte so an appended tail is seen:
+                    # longer than 32 is a tampered key, broken
+                    # + degraded below, never silently trimmed
+                    # to [:32].  Shorter keeps the existing
+                    # path (fresh empty file generates; a
+                    # truncated key regenerates and the state
+                    # MAC then fails closed as degraded).
+                    _kraw = os.read(_kfd, 33)
+                    if len(_kraw) > 32:
+                        raise ValueError("beacon key too long")
                     if len(_kraw) < 32:
                         _kraw = secrets.token_bytes(32)
                         os.lseek(_kfd, 0, os.SEEK_SET)
                         os.ftruncate(_kfd, 0)
                         os.write(_kfd, _kraw)
                         os.fsync(_kfd)
-                    self._beacon_state_mac_key = _kraw[:32]
+                    self._beacon_state_mac_key = _kraw
                 finally:
                     os.close(_kfd)
             except _EXPECTED_ERRORS:
@@ -5243,10 +5404,13 @@ class MeetingPoint:
             if os.path.lexists(_key_path):
                 _kfd = _open_existing_private(_key_path, os.O_RDONLY)
                 try:
-                    _kdisk = os.read(_kfd, 64)
+                    # candidate11-r3 (N19): compare the full
+                    # length too -- read 33 so a live-appended
+                    # tail refuses the save, not just [:32].
+                    _kdisk = os.read(_kfd, 33)
                 finally:
                     os.close(_kfd)
-                if _kdisk[:32] != self._beacon_state_mac_key:
+                if _kdisk != self._beacon_state_mac_key:
                     return False
             else:
                 _kfd = _open_private(_key_path, os.O_WRONLY)
@@ -6233,7 +6397,8 @@ class MeetingPoint:
                     # eviction (group at quota) is likewise
                     # never frozen.  Updates bypass (old).
                     _mono = time.monotonic()
-                    _gkey = (b.get("role") or "peer", b["region"])
+                    _gkey = (b.get("role") or "peer",
+                             _region_key(b["region"]))
                     _adm = [t for t in
                             self._newcomer_admissions.get(_gkey, [])
                             if _mono - t < MEETING_NEWCOMER_WINDOW_S]
@@ -6242,12 +6407,12 @@ class MeetingPoint:
                         self._newcomer_burst_base[_gkey] = sum(
                             1 for v in self.beacons.values()
                             if (v.get("role") or "peer") == _gkey[0]
-                            and v.get("region") == _gkey[1])
+                            and _region_key(v.get("region")) == _gkey[1])
                     _base = self._newcomer_burst_base.get(_gkey, 0)
                     _group_n = sum(
                         1 for v in self.beacons.values()
                         if (v.get("role") or "peer") == _gkey[0]
-                        and v.get("region") == _gkey[1])
+                        and _region_key(v.get("region")) == _gkey[1])
                     # 2026-12-25 decision A, freeze-span repair:
                     # once the burst cap has triggered a freeze,
                     # the freeze is honoured for its whole span
@@ -6357,7 +6522,8 @@ class MeetingPoint:
                     role = b.get("role") or "peer"
                     group = [v for v in self.beacons.values()
                              if (v.get("role") or "peer") == role
-                             and v.get("region") == b["region"]]
+                             and _region_key(v.get("region"))
+                             == _region_key(b["region"])]
                     if len(group) >= MAX_MEETING_ROLE_SHARE:
                         eligible = [v for v in group
                                     if self._pin_eligible(v, now)]
@@ -6440,7 +6606,8 @@ class MeetingPoint:
                             return v.get("role") in (None, "peer")
 
                         same = [v for v in self.beacons.values()
-                                if v.get("region") == b["region"]]
+                                if _region_key(v.get("region"))
+                                == _region_key(b["region"])]
                         all_beacons = list(self.beacons.values())
                         victim = None
                         seniority_ids = self._seniority_ids(
@@ -6540,7 +6707,8 @@ class MeetingPoint:
                 # persist, which only leaves a window open for
                 # lookups, bounded by the lane's own buckets.
                 if old is None:
-                    _gkey = (b.get("role") or "peer", b["region"])
+                    _gkey = (b.get("role") or "peer",
+                             _region_key(b["region"]))
                     self._newcomer_admissions.setdefault(
                         _gkey, []).append(time.monotonic())
                     self._lookup_lane_until = (time.monotonic()
@@ -6633,7 +6801,8 @@ class MeetingPoint:
                 self._prune_first_seen()
                 found = [b for b in self.beacons.values()
                          if isinstance(b, dict)
-                         and b.get("region") == msg["region"]
+                         and _region_key(b.get("region"))
+                         == _region_key(msg["region"])
                          and _is_int(b.get("expiry"))
                          and b["expiry"] >= now_s()
                          # candidate6 (H5/H6): degraded anchors
@@ -12692,6 +12861,15 @@ class Phone:
         still caps the total."""
         if not isinstance(b, dict):
             return False
+        # candidate11-r1 (attack N15): internal bulk scan --
+        # shape junk is refused by the cheap check directly,
+        # without beacon_ok's timing floor (the sender knows
+        # its own shape; the floor guards the external
+        # verify/beacon oracle, and the discover verify
+        # budget must not burn 18ms per junk beacon).
+        if not _beacon_shape_ok(b, self.addr_mode,
+                                self._paired_hosts):
+            return False
         key = (b.get("peer_id"), b.get("seq"), b.get("sig"))
         now = time.monotonic()
         with self._discover_bad_lock:
@@ -12753,7 +12931,9 @@ class Phone:
         # budget first so a Sybil crowd cannot starve them out.
         by_peer = {}
         for b in found:
-            if not isinstance(b, dict) or b.get("region") != region \
+            if not isinstance(b, dict) \
+                    or _region_key(b.get("region")) \
+                    != _region_key(region) \
                     or not _is_hex(b.get("peer_id"), 32) \
                     or not _is_int(b.get("seq"), 1, 2 ** 53) \
                     or b["peer_id"] == self.peer_id:
@@ -12973,7 +13153,8 @@ class Phone:
                           and v["expiry"] >= now}
             self._cap_known(protected=round_found)
             merged = {b["peer_id"]: b for b in self.known.values()
-                      if b["region"] == region}
+                      if _region_key(b["region"])
+                      == _region_key(region)}
         # this round's beacons are returned even if the cache cap
         # evicted older entries: discovery result is never silently
         # smaller than what valid points just returned
@@ -13137,6 +13318,10 @@ class Phone:
         if self.role != "restaurant":
             raise ValueError("only a restaurant issues quotes")
         pub_from_b64(customer_pub)
+        # candidate11-r1 (attack N11): issuance refuses a
+        # self-quote, as validation does.
+        if customer_pub == self.key.pub_b64:
+            raise ValueError("self-quote refused")
         subtotal = _items_subtotal(items)
         if subtotal is None:
             raise ValueError("bad quote items")
@@ -13144,6 +13329,13 @@ class Phone:
                     discount_piasters):
             if not _is_int(fee, 0, MAX_MONEY_PIASTERS):
                 raise ValueError("bad quote fee/discount")
+        # candidate11-r1 (attack N12): issuance enforces the
+        # same relative fee cap validation does, so a quote
+        # is never signed dead on arrival.
+        _fee_cap = max(10 * subtotal, 100000)
+        if delivery_fee_piasters > _fee_cap \
+                or service_fee_piasters > _fee_cap:
+            raise ValueError("quote fee over relative cap")
         if not _is_int(ttl, 1, QUOTE_MAX_TTL):
             raise ValueError("bad quote ttl")
         if address is None:
@@ -13835,6 +14027,133 @@ class Phone:
         except _EXPECTED_ERRORS:
             return False
 
+    def _repoint_confirmed_record(self, nonce, record, prepared):
+        """candidate11-r2 (attack candidate10 round2 N15): an
+        idempotent re-confirm whose fresh prepared carries a valid
+        signed restaurant beacon for the SAME restaurant_pub at a
+        different address re-points the prior confirmed record at
+        that address instead of returning the stale one forever
+        (restaurant restarted/moved between discovery and confirm;
+        fresh re-prepare alone never healed it, only an explicit
+        refresh_record did).  Only restaurant_addr changes: commit,
+        blob, receipts, basket hash and amount are untouched, so no
+        duplicate order can be minted.  The beacon is re-validated
+        here (signature, peer_id, pub, addr binding -- the F9 bar
+        _confirm already applied to prepared): an address not bound
+        to a signed beacon for this restaurant never re-points the
+        record.  The record stores no restaurant-beacon seq, so a
+        valid unexpired signed beacon for the same pub at a
+        different address is the authority, exactly as in
+        refresh_record.  Callers hold _lock and _state_file_lock and
+        call only while alive.  Returns the record to return
+        (healed and persisted in memory + durable outbox line, or
+        unchanged when no heal applies), or None when persisting
+        the heal failed -- the caller then fails closed."""
+        try:
+            if not isinstance(record, dict) \
+                    or not isinstance(record.get("commit"), dict) \
+                    or record["commit"].get("nonce") != nonce \
+                    or record["commit"].get("hash") != prepared.get("hash") \
+                    or record["commit"].get("customer_pub") \
+                    != self.key.pub_b64 \
+                    or record.get("restaurant_pub") \
+                    != prepared.get("restaurant_pub") \
+                    or record["commit"].get("restaurant_key_id") \
+                    != prepared.get("restaurant_id"):
+                return record
+            beacon = prepared.get("restaurant_beacon")
+            if not isinstance(beacon, dict) \
+                    or not beacon_ok(beacon, self.addr_mode,
+                                     self._paired_hosts) \
+                    or beacon.get("peer_id") \
+                    != prepared.get("restaurant_id") \
+                    or beacon.get("pub") \
+                    != prepared.get("restaurant_pub") \
+                    or list(beacon.get("addr", [])) != \
+                    list(prepared.get("restaurant_addr", [])):
+                return record
+            if list(record.get("restaurant_addr", [])) == \
+                    list(prepared["restaurant_addr"]):
+                return record
+            healed = _snapshot(record)
+            healed["restaurant_addr"] = \
+                list(prepared["restaurant_addr"])
+            if not _valid_record(
+                    healed, addr_mode=self.addr_mode,
+                    paired_hosts=self._paired_hosts,
+                    allow_legacy=self.legacy_migration):
+                return record
+            if self.outbox_path and os.path.lexists(self.outbox_path):
+                # Rewrite this record's durable line in place (the
+                # loader is first-line-wins per nonce, so appending
+                # a healed copy would be quarantined as a conflict).
+                # Other lines -- parsable or not -- are preserved
+                # byte-for-byte, as in _drop_confirmed_record.
+                durable = {k: v for k, v in healed.items()
+                           if k != "peer_beacons"}
+                payload = canonical(durable) + b"\n"
+                if len(payload) > MAX_MSG:
+                    return None
+                commit = record["commit"]
+                tmp = self.outbox_path + ".repoint-tmp." \
+                    + str(os.getpid())
+                try:
+                    with _file_lock(self.outbox_path, os.O_RDWR,
+                                    create=False) as fh:
+                        fh.seek(0)
+                        if os.fstat(fh.fileno()).st_size \
+                                > MAX_OUTBOX_BYTES:
+                            return None
+                        data = fh.read()
+                    kept, replaced = [], 0
+                    for line in data.splitlines(keepends=True):
+                        swap = False
+                        try:
+                            parsed = _strict_json(line)
+                            c = parsed.get("commit") \
+                                if isinstance(parsed, dict) else None
+                            swap = isinstance(c, dict) \
+                                and c.get("nonce") == nonce \
+                                and c.get("customer_pub") \
+                                == self.key.pub_b64 \
+                                and c.get("hash") == commit.get("hash") \
+                                and c.get("ts") == commit.get("ts") \
+                                and parsed.get("restaurant_pub") \
+                                == prepared["restaurant_pub"]
+                        except _EXPECTED_ERRORS:
+                            swap = False
+                        if swap:
+                            kept.append(payload)
+                            replaced += 1
+                        else:
+                            kept.append(line)
+                    if replaced:
+                        new_bytes = b"".join(kept)
+                        if len(new_bytes) > MAX_OUTBOX_BYTES:
+                            return None
+                        fd = _open_private(
+                            tmp, os.O_WRONLY | os.O_TRUNC)
+                        try:
+                            with os.fdopen(fd, "wb") as out:
+                                out.write(new_bytes)
+                                out.flush()
+                                os.fsync(out.fileno())
+                        except BaseException:
+                            os.close(fd)
+                            raise
+                        os.replace(tmp, self.outbox_path)
+                        _fsync_dir(self.outbox_path)
+                finally:
+                    try:
+                        if os.path.lexists(tmp):
+                            os.unlink(tmp)
+                    except OSError:
+                        pass
+            self._confirmed[nonce] = healed
+            return healed
+        except _EXPECTED_ERRORS:
+            return None
+
     def confirm(self, prepared, order):
         """Instant local confirm, no network. Idempotent per nonce.
         I1: a prior record for the nonce is returned ONLY if it is the
@@ -14036,6 +14355,18 @@ class Phone:
                         return {"state": "DRAFT",
                                 "reason": "confirmed marker persistence "
                                           "failed: fail closed"}
+                    if self.server.alive:
+                        # N15 heal: a fresh beacon-bound address
+                        # for the same restaurant replaces the
+                        # stale one in the returned+persisted
+                        # record; a stopped phone stays read-only.
+                        prior = self._repoint_confirmed_record(
+                            nonce, prior, prepared)
+                        if prior is None:
+                            return {"state": "DRAFT",
+                                    "reason": "confirmed record "
+                                              "address update failed: "
+                                              "fail closed"}
                     return _strict_json(canonical(prior))
                 if not self.server.alive:
                     # A stopped phone creates no new confirmation
@@ -14058,6 +14389,16 @@ class Phone:
                         return {"state": "DRAFT",
                                 "reason": "confirmed marker persistence "
                                           "failed: fail closed"}
+                    # N15 heal on the durable-record path too
+                    # (customer restarted, memory empty): same
+                    # beacon-bound re-point, persisted in place.
+                    saved = self._repoint_confirmed_record(
+                        nonce, saved, prepared)
+                    if saved is None:
+                        return {"state": "DRAFT",
+                                "reason": "confirmed record "
+                                          "address update failed: "
+                                          "fail closed"}
                     self._confirmed[nonce] = saved
                     return _strict_json(canonical(saved))
                 if marker is not None:
@@ -16160,6 +16501,19 @@ _NAME_CONFUSABLES = {
     "\u13df": "C", "\u13e2": "P", "\u13e6": "K",
     "\u13d4": "T", "\u13d9": "V", "\u13b7": "M",
     "\u13a1": "R", "\u13ef": "W", "\u13b3": "W",
+    # candidate11-r1 (attacks N04/N05): Latin ligature/
+    # stroke letters with no NFKD decomposition (\u0153/\u00e6/
+    # \u0142/\u00f8 read oe/ae/l/o) and Arabic-script letter
+    # variants (\u06a4/\u06a2/\u06a7 read \u0641/\u0641/\u0642, as
+    # \u067e/\u0686 already folded to \u0628/\u062c).
+    "\u0153": "oe", "\u0152": "Oe", "\u00e6": "ae",
+    "\u00c6": "Ae", "\u0142": "l", "\u0141": "L",
+    "\u00f8": "o", "\u00d8": "O", "\u0111": "d",
+    "\u0110": "D", "\u00f0": "d", "\u00d0": "D",
+    "\u00fe": "th", "\u00de": "Th",
+    "\u06a2": "\u0641", "\u06a3": "\u0641",
+    "\u06a4": "\u0641", "\u06a5": "\u0641",
+    "\u06a6": "\u0642", "\u06a7": "\u0642",
     "\u2ca9": "y", "\u2cab": "x", "\u0561": "a",
     "\u0565": "e", "\u0578": "n", "\u057d": "u",
     "\u057f": "t", "\u0581": "g", "\u04d5": "a",
@@ -16284,7 +16638,11 @@ def _item_name_key(name):
     # digits from the punctuation-separator fold below, so
     # 0.5 / \u0661\u066b\u0665 / 1/2 survive as one quantity
     # token (placeholders restored / parsed after the fold).
-    key = re.sub(r"(\d)[.\u066b](\d)",
+    # candidate11-r1 (attack N02): a comma between digits
+    # is a decimal comma (0,5 == 0.5), protected like the
+    # decimal point; three-digit groups were already
+    # folded as thousand separators above (1,000 == 1000).
+    key = re.sub(r"(\d)[,.\u066b\u060c](\d)",
                  lambda m: m.group(1) + "\x01" + m.group(2), key)
     key = re.sub(r"(\d)\s*[/\u2044\u00f7]\s*(\d)",
                  lambda m: m.group(1) + "\x00" + m.group(2), key)
@@ -16362,6 +16720,20 @@ def _item_name_key(name):
         except (ValueError, ZeroDivisionError):
             return None
 
+    def _sci_qty(token):
+        # candidate11-r1 (attack N03): scientific notation
+        # sizes (1e3\u0645\u0644 == 1000\u0645\u0644) parse as an
+        # exact Fraction; the exponent is bounded so a
+        # hostile token cannot mint a giant integer.
+        _m = re.fullmatch(
+            r"(\d+(?:\x01\d+)?)[eE]([+-]?\d+)", token)
+        if not _m or abs(int(_m.group(2))) > 18:
+            return None
+        _mant = _qty(_m.group(1))
+        if _mant is None:
+            return None
+        return _mant * Fraction(10) ** int(_m.group(2))
+
     _out_words = []
     _i = 0
     while _i < len(words):
@@ -16370,6 +16742,22 @@ def _item_name_key(name):
         if _q is None and re.fullmatch(
                 r"\d+(?:\x01\d+)?(?:\x00\d+)?", _w):
             _q = _qty(_w)
+        if _q is None:
+            _q = _sci_qty(_w)
+        if _q is not None and _q.denominator == 1 \
+                and _i + 1 < len(words):
+            # candidate11-r1 (attack N01): a mixed number --
+            # integer followed by a fraction token/word
+            # (1\u00bd, 1 1/2, 2\u00bc) is ONE quantity before
+            # the unit applies, not integer + fraction*unit.
+            _nxt = words[_i + 1]
+            _frac = _ITEM_NUM_WORDS.get(_nxt)
+            if _frac is None and re.fullmatch(
+                    r"\d+\x00\d+", _nxt):
+                _frac = _qty(_nxt)
+            if _frac is not None and 0 < _frac < 1:
+                _q = _q + _frac
+                _i += 1
         if _q is not None:
             # quantity + following standalone unit word
             if _i + 1 < len(words) \
@@ -16382,10 +16770,13 @@ def _item_name_key(name):
                 _i += 1
             continue
         _m = re.fullmatch(
-            r"(\d+(?:\x01\d+)?(?:\x00\d+)?)"
+            r"(\d+(?:\x01\d+)?(?:\x00\d+)?"
+            r"|\d+(?:\x01\d+)?[eE][+-]?\d+)"
             r"([^\d\x00\x01+#]+)", _w)
         if _m and _m.group(2).lower() in _ITEM_UNITS:
             _q = _qty(_m.group(1))
+            if _q is None:
+                _q = _sci_qty(_m.group(1))
             if _q is not None:
                 _factor, _base = _ITEM_UNITS[_m.group(2).lower()]
                 _out_words.append(str(_q * _factor) + _base)
@@ -16407,7 +16798,7 @@ def _items_subtotal(items):
     the same line is a money-ambiguity, fail closed)."""
     if not isinstance(items, list) or not (1 <= len(items) <= 100):
         return None
-    subtotal, prices = 0, {}
+    subtotal, prices, quantities = 0, {}, {}
     for item in items:
         if not isinstance(item, dict) \
                 or set(item) != {"name", "qty", "price_piasters"} \
@@ -16432,6 +16823,14 @@ def _items_subtotal(items):
         if prices.setdefault(_name_key,
                              item["price_piasters"]) \
                 != item["price_piasters"]:
+            return None
+        # candidate11-r1 (attack N10): the qty cap is per
+        # item, not per line -- splitting one item over
+        # 100 lines of qty 1000 minted 100,000 units past
+        # the single-line 1001 refusal.
+        quantities[_name_key] = quantities.get(_name_key, 0) \
+            + item["qty"]
+        if quantities[_name_key] > 1000:
             return None
         subtotal += item["qty"] * item["price_piasters"]
         if subtotal > MAX_MONEY_PIASTERS:
@@ -16486,10 +16885,21 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                         or not _canonical_ws_ok(quote["address"])
                         or not _canonical_text_ok(
                             quote["address"])))
-                    or order.get("address") != quote["address"])):
+                    # candidate11-r1 (attack N09): the fee
+                    # address binds after orthography folding
+                    # (legacy spellings included), so one
+                    # street cannot carry two delivery fees
+                    # under \u0629/\u0647 or \u0649/\u064a spellings.
+                    or _orthography_fold(order.get("address") or "")
+                    != _orthography_fold(quote["address"]))):
             return False
         pub_from_b64(quote["restaurant_pub"])
         pub_from_b64(quote["customer_pub"])
+        # candidate11-r1 (attack N11): no self-quote -- a
+        # restaurant signing a quote to its own key as the
+        # customer is a self-sale with a full record.
+        if quote["customer_pub"] == quote["restaurant_pub"]:
+            return False
         if key_id_of(quote["restaurant_pub"]) != quote["restaurant"] \
                 or (restaurant_pub is not None
                     and quote["restaurant_pub"] != restaurant_pub) \
@@ -16501,12 +16911,26 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
         money = ("subtotal_piasters", "delivery_fee_piasters",
                  "service_fee_piasters", "discount_piasters",
                  "total_piasters")
+        # candidate11-r1 (attack N12): fees capped relative
+        # to the basket -- each fee <= max(10x subtotal,
+        # 100000 piasters floor for a tiny/free basket);
+        # gate fees run 2500 on a 9000 basket, discounts to
+        # 1x subtotal.  A 10^12 fee offset by a 10^12
+        # discount on a 100 basket (gross flows 10^10x the
+        # basket in a signed record) is refused; discount
+        # is then bounded by subtotal + capped fees.
+        # Legacy durable quotes keep loading in-window.
         if not all(_is_int(quote[k], 0, MAX_MONEY_PIASTERS)
                    for k in money) \
                 or quote["subtotal_piasters"] != subtotal \
                 or quote["discount_piasters"] > subtotal \
                 + quote["delivery_fee_piasters"] \
                 + quote["service_fee_piasters"] \
+                or (not allow_legacy and (
+                    quote["delivery_fee_piasters"]
+                    > max(10 * subtotal, 100000)
+                    or quote["service_fee_piasters"]
+                    > max(10 * subtotal, 100000))) \
                 or quote["total_piasters"] != subtotal \
                 + quote["delivery_fee_piasters"] \
                 + quote["service_fee_piasters"] \
@@ -16622,8 +17046,13 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
                     # separators only, alnum at both ends --
                     # trailing/double punctuation minted new
                     # idempotency keys for one request.
+                    # candidate11-r1 (attack N19): one
+                    # canonical separator -- order-1 /
+                    # order_1 / order.1 were three
+                    # idempotency keys for one request.
+                    # Gate crids are hyphen/alnum only.
                     or re.fullmatch(
-                        r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*",
+                        r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*",
                         order["client_request_id"])
                     is None))):
             return False
