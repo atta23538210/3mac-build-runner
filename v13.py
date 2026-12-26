@@ -888,6 +888,16 @@ CHALLENGE_RATE_BURST = 30.0
 CHALLENGE_RATE_PER_SEC = 2.0
 CHALLENGE_BURST_WINDOW_S = 5.0
 CHALLENGE_COOLDOWN_S = 5.0
+# candidate13 (attack Q14): a rotating-source unsigned
+# flood drained the one global bucket and its cooldown
+# then refused an honest unsigned challenge from a
+# fresh source.  A source with no unsigned signature in
+# the window may draw ONE reserve signature (bounded
+# total per window, so signing CPU stays capped at
+# burst+reserve); sources that already signed in the
+# window -- the flood -- stay under the general bucket
+# and cooldown exactly as before.
+CHALLENGE_RESERVE_BURST = 64
 MAX_PROBE_RATE_KEYS = 256
 # v13.25-fix (round-6 completion -- distinct-commit burst
 # regression): successful probe results are cached for this long,
@@ -2549,12 +2559,21 @@ def _region_key(v):
     # region key now keeps all three.  \u0627\u0644\u0634\u0631\u0642
     # still folds to \u0634\u0631\u0642 in the key (the bare
     # compass word itself stays refused by _region_ok).
-    _al_keep = {"\u0627\u0644\u0645\u0627\u0633",
-                "\u0627\u0644\u0648\u0627\u0646",
-                "\u0627\u0644\u0628\u0648\u0645"}
-    words = [w[2:] if len(w) >= 5
-             and w.startswith("\u0627\u0644")
-             and w not in _al_keep else w
+    # candidate13 (attack Q14): stripping the article from
+    # EVERY word merged distinct regions outside the old
+    # 3-word keep-list (\u0627\u0644\u0633\u0644\u0627\u0645/\u0633\u0644\u0627\u0645,
+    # \u0627\u0644\u0646\u0648\u0631/\u0646\u0648\u0631, \u0627\u0644\u0648\u062d\u062f\u0647/\u0648\u062d\u062f\u0647,
+    # \u0627\u0644\u0627\u0645\u0644/\u0627\u0645\u0644).  Invert the list: the
+    # article folds only on the compass words whose bare
+    # form _region_ok refuses as a region spelling, so
+    # \u0627\u0644\u0634\u0631\u0642 still keys as \u0634\u0631\u0642 for lookup
+    # while every other \u0627\u0644-word keeps its identity.
+    _al_strip = {"\u0627\u0644\u0634\u0631\u0642",
+                 "\u0627\u0644\u063a\u0631\u0628",
+                 "\u0627\u0644\u0634\u0645\u0627\u0644",
+                 "\u0627\u0644\u062c\u0646\u0648\u0628",
+                 "\u0627\u0644\u0648\u0633\u0637"}
+    words = [w[2:] if w in _al_strip else w
              for w in key.split()]
     return " ".join(words)
 
@@ -2595,6 +2614,61 @@ def _address_ok(v):
             and _canonical_text_ok(v)):
         return False
     if "\u0634" in v.split():
+        return False
+    # candidate13 (attacks Q15/Q16/Q17): the canonical
+    # spelling is numeric and full-word.  Ordinal words
+    # (\u0627\u0644\u0634\u0627\u0631\u0639 \u0627\u0644\u062e\u0627\u0645\u0633 for
+    # \u0634\u0627\u0631\u0639 5), the \u0631\u0642\u0645 filler
+    # (\u0645\u0646\u0632\u0644 \u0631\u0642\u0645 5 for \u0645\u0646\u0632\u0644 5) and
+    # abbreviation tokens (\u0639/\u062f/\u0645/\u0634\u0642 for
+    # \u0639\u0645\u0627\u0631\u0647/\u062f\u0648\u0631/\u0645\u064a\u062f\u0627\u0646/\u0634\u0642\u0647)
+    # each minted a second fee address for one place --
+    # refused like the \u0634 token above.  A vague address
+    # with no identifier at all (a bare generic noun, or a
+    # landmark phrase \u0627\u0645\u0627\u0645 \u0627\u0644\u0645\u062f\u0631\u0633\u0647 /
+    # \u0628\u062c\u0648\u0627\u0631 \u0627\u0644\u0645\u0633\u062c\u062f with no number)
+    # is not a fee address either; named/hyphenated
+    # spellings the gate uses (near-street,
+    # secret-address-xyz) stay valid.
+    _words = v.split()
+    _ordinals = {
+        "\u0627\u0644\u0627\u0648\u0644", "\u0627\u0644\u062b\u0627\u0646\u064a",
+        "\u0627\u0644\u062b\u0627\u0644\u062b", "\u0627\u0644\u0631\u0627\u0628\u0639",
+        "\u0627\u0644\u062e\u0627\u0645\u0633", "\u0627\u0644\u0633\u0627\u062f\u0633",
+        "\u0627\u0644\u0633\u0627\u0628\u0639", "\u0627\u0644\u062b\u0627\u0645\u0646",
+        "\u0627\u0644\u062a\u0627\u0633\u0639", "\u0627\u0644\u0639\u0627\u0634\u0631",
+        "\u0627\u0648\u0644", "\u062b\u0627\u0646\u064a", "\u062b\u0627\u0644\u062b",
+        "\u0631\u0627\u0628\u0639", "\u062e\u0627\u0645\u0633", "\u0633\u0627\u062f\u0633",
+        "\u0633\u0627\u0628\u0639", "\u062b\u0627\u0645\u0646", "\u062a\u0627\u0633\u0639",
+        "\u0639\u0627\u0634\u0631", "first", "second", "third",
+        "fourth", "fifth", "sixth", "seventh", "eighth",
+        "ninth", "tenth"}
+    if any(w in _ordinals for w in _words):
+        return False
+    if any(w in ("\u0631\u0642\u0645", "no", "number", "num")
+           for w in _words):
+        return False
+    if any(w in ("\u0639", "\u062f", "\u0645", "\u0634\u0642",
+                 "\u0637", "\u062d") for w in _words) \
+            and len(_words) > 1:
+        return False
+    _generic = {"\u0628\u064a\u062a", "\u0634\u0627\u0631\u0639",
+                "\u0639\u0645\u0627\u0631\u0647", "\u062f\u0648\u0631",
+                "\u0634\u0642\u0647", "\u0645\u064a\u062f\u0627\u0646",
+                "\u0645\u0646\u0632\u0644", "\u062d\u064a",
+                "\u0645\u0646\u0637\u0642\u0647", "\u0642\u0631\u064a\u0647",
+                "\u0645\u062f\u064a\u0646\u0647", "home", "house",
+                "street", "address", "building", "floor",
+                "apartment", "flat"}
+    if len(_words) == 1 and _words[0] in _generic:
+        return False
+    if not any(ch.isdigit() for ch in v) and _words \
+            and _words[0] in ("\u0627\u0645\u0627\u0645",
+                              "\u0628\u062c\u0648\u0627\u0631",
+                              "\u062c\u0646\u0628", "\u0642\u0631\u0628",
+                              "\u062e\u0644\u0641", "\u0642\u062f\u0627\u0645",
+                              "near", "beside", "behind",
+                              "opposite"):
         return False
     if re.search(r"(?<!\d)0\d", v):
         return False
@@ -2657,6 +2731,20 @@ def _region_ok(v):
              "beni suef", "alsharq", "elsharq",
              "al-sharq", "el-sharq",
              "al sharq", "el sharq"):
+        return False
+    # candidate13 (attack Q13): the alias list was literal
+    # -- benisuef / bani-suef / bani suef / ash-sharq /
+    # alshark / sharq sat just outside it as six more
+    # discovery keys for the two product regions.  Compare
+    # the compact form (hyphens/spaces removed) against
+    # the alias family instead of enumerating spellings;
+    # the canonical beni-suef / \u0627\u0644\u0634\u0631\u0642 stay.
+    _compact = v.replace("-", "").replace(" ", "")
+    if v != "beni-suef" and _compact in (
+            "benisuef", "banisuef", "benisweif",
+            "banisweif", "alsharq", "elsharq",
+            "ashsharq", "alshark", "elshark",
+            "ashshark", "sharq", "shark"):
         return False
     for _i, ch in enumerate(v):
         if unicodedata.category(ch)[0] in "PS":
@@ -3099,6 +3187,7 @@ _JSON_STRUCT_TABLE = bytes(
 _JSON_STRUCT_DELETE = bytes(
     _b for _b in range(256) if _b not in b",:{}[]")
 _JSON_STRING_RE = re.compile(rb'"[^"\\]*+(?:\\.[^"\\]*+)*+"')
+_JSON_TRAILING_BS_RE = re.compile(rb"\\+$")
 
 
 def _json_outside_strings(raw):
@@ -3124,10 +3213,13 @@ def _json_outside_strings(raw):
             if ncand > 4096:
                 return None
             start = at + 2
-            run, j = 1, at - 1
-            while j >= 0 and raw[j] == 92:      # backslash run
-                run += 1
-                j -= 1
+            # candidate13 (attack Q18): parity of the
+            # backslash run before this quote via one
+            # anchored C regex scan (endpos, no copy) --
+            # the per-byte walk over a 1MB backslash-dense
+            # string cost ~32x the parse itself.
+            run = len(_JSON_TRAILING_BS_RE.search(
+                raw, 0, at + 1).group())
             if run % 2 == 0:
                 continue                        # delimiter quote
             pos = at + 1
@@ -3928,6 +4020,12 @@ class _Server:
         # the bucket.  Creation is capped at MAX_RATE_IPS groups
         # so the map itself cannot grow without bound.
         self._deny_counts = {}
+        # candidate13 (attack Q14): raw source IP of the
+        # connection whose handler is running on this
+        # thread (the host-group key deliberately merges
+        # loopback aliases; challenge fairness needs the
+        # literal source).
+        self._tls = threading.local()
         # v13.29-fix-burst (round-10, 30-vs-28): host group ->
         # monotonic time of its last admission (registration in
         # _loop).  An over-cap refusal within _BURST_REFUSAL_WINDOW
@@ -4462,7 +4560,8 @@ class _Server:
                 # rotation must not multiply live-connection or
                 # rate buckets. On loopback every source was already
                 # one IP, so simulation behaviour is unchanged.
-                threading.Thread(target=self._serve, args=(conn, group),
+                threading.Thread(target=self._serve,
+                                 args=(conn, group, ip),
                                  daemon=True).start()
             except BaseException:
                 # Thread-start failure (resource exhaustion) must not
@@ -4496,7 +4595,7 @@ class _Server:
                 if registered:
                     self._sem.release()
 
-    def _serve(self, conn, key="?"):
+    def _serve(self, conn, key="?", source_ip=None):
         # `key` is the host-group key from _loop (v13.21-fix9), not
         # the raw source IP: rate and live-connection accounting
         # share it.
@@ -4619,7 +4718,11 @@ class _Server:
             # over with time.  A lottery grant does not reset it
             # either: the flood is still on, and the lottery must
             # stay live for the next honest retry.
-            reply = self.handler(msg)
+            self._tls.source_ip = source_ip
+            try:
+                reply = self.handler(msg)
+            finally:
+                self._tls.source_ip = None
             if not isinstance(reply, dict):
                 reply = {"error": "bad reply"}
             data = canonical(reply) + b"\n"
@@ -4776,6 +4879,17 @@ def _beacon_shape_ok(b, addr_mode="simulation", paired_hosts=()):
         if b["issued"] < now - BEACON_MAX_TTL:
             return False
         if not (0 < b["expiry"] - b["issued"] <= BEACON_MAX_TTL):
+            return False
+        # candidate13 (attack Q17): seq is minted as
+        # max(prev+1, issued*10^6) (make_beacon), so a seq
+        # far ahead of its own issued is a poisoned
+        # identity lock (seq=2^53 at a dead address out-
+        # ranked every honest re-announce until expiry).
+        # Bound seq ahead of its issued second: a clock
+        # jump forward and back (angle 18, +8d) legitimately
+        # leaves seq ahead of issued, so the margin is a
+        # year -- 2^53 sits ~228 years ahead and refuses.
+        if b["seq"] > (b["issued"] + 366 * 86400) * 1000000:
             return False
         return b["peer_id"] == key_id_of(b["pub"])
     except _EXPECTED_ERRORS:
@@ -7452,6 +7566,14 @@ class Phone:
         # Monotonic times of recent unsigned signatures, for
         # the rolling burst window (CHALLENGE_BURST_WINDOW_S).
         self._challenge_signed_at = []
+        # candidate13 (attack Q14): source IP -> monotonic
+        # time of its last unsigned signature in the
+        # window, and reserve-draw times (see
+        # CHALLENGE_RESERVE_BURST).  Only signed sources
+        # are recorded, so the map is bounded by
+        # burst+reserve entries per window.
+        self._challenge_sources = {}
+        self._challenge_reserve_at = []
         # v13.22-fixC (round-3 M7): per-requester buckets for SIGNED
         # probe challenges (see _probe_rate_allow): the old single
         # shared probe bucket let one key flood 10 signed challenges
@@ -10015,28 +10137,49 @@ class Phone:
                         return {"error": "challenge rate limited"}
                 else:
                     now_m = time.monotonic()
-                    if now_m < self._challenge_cooldown_until:
-                        self._challenge_cooldown_until = \
-                            now_m + CHALLENGE_COOLDOWN_S
-                        self._challenge_rate = [0.0, now_m]
-                        return {"error": "challenge rate limited"}
+                    _src = getattr(
+                        getattr(self.server, "_tls", None),
+                        "source_ip", None) or "?"
                     self._challenge_signed_at = [
                         t for t in self._challenge_signed_at
                         if now_m - t < CHALLENGE_BURST_WINDOW_S]
+                    self._challenge_reserve_at = [
+                        t for t in self._challenge_reserve_at
+                        if now_m - t < CHALLENGE_BURST_WINDOW_S]
+                    self._challenge_sources = {
+                        k: t for k, t in
+                        self._challenge_sources.items()
+                        if now_m - t < CHALLENGE_BURST_WINDOW_S}
+                    _src_signed = _src in self._challenge_sources
+                    _cooling = now_m < \
+                        self._challenge_cooldown_until
                     bucket = self._challenge_rate
                     tokens = min(
                         CHALLENGE_RATE_BURST,
                         bucket[0] + (now_m - bucket[1])
                         * CHALLENGE_RATE_PER_SEC)
-                    if tokens < 1.0 or len(
-                            self._challenge_signed_at) >= \
+                    if not _cooling and tokens >= 1.0 and len(
+                            self._challenge_signed_at) < \
                             int(CHALLENGE_RATE_BURST):
-                        self._challenge_cooldown_until = \
-                            now_m + CHALLENGE_COOLDOWN_S
-                        self._challenge_rate = [0.0, now_m]
-                        return {"error": "challenge rate limited"}
-                    self._challenge_rate = [tokens - 1.0, now_m]
-                    self._challenge_signed_at.append(now_m)
+                        self._challenge_rate = [tokens - 1.0,
+                                                now_m]
+                        self._challenge_signed_at.append(now_m)
+                        self._challenge_sources[_src] = now_m
+                    elif not _src_signed and len(
+                            self._challenge_reserve_at) < \
+                            CHALLENGE_RESERVE_BURST:
+                        # Fresh source: one reserve
+                        # signature even while the flood
+                        # sources cool down (Q14).
+                        self._challenge_reserve_at.append(now_m)
+                        self._challenge_sources[_src] = now_m
+                    else:
+                        if _src_signed:
+                            self._challenge_cooldown_until = \
+                                now_m + CHALLENGE_COOLDOWN_S
+                            self._challenge_rate = [0.0, now_m]
+                        return {"error":
+                                "challenge rate limited"}
             ts = now_s()
             body = {"type": "challenge", "proto": PROTOCOL_VERSION,
                     "peer_id": self.peer_id,
@@ -13128,6 +13271,9 @@ class Phone:
                     != _region_key(region) \
                     or not _is_hex(b.get("peer_id"), 32) \
                     or not _is_int(b.get("seq"), 1, 2 ** 53) \
+                    or not _is_int(b.get("issued")) \
+                    or b["seq"] > (b["issued"] + 366 * 86400) \
+                    * 1000000 \
                     or b["peer_id"] == self.peer_id:
                 continue
             by_peer.setdefault(b["peer_id"], []).append(b)
@@ -16798,7 +16944,6 @@ _ITEM_NUM_WORDS = {
     "\u062a\u0645\u0646\u062a\u0627\u0634\u0631": Fraction(18),
     "\u062a\u0633\u0639\u062a\u0627\u0634\u0631": Fraction(19),
     "\u0645\u0627\u0621\u0647": Fraction(100),
-    "\u0645\u064a\u0647": Fraction(100),
     "\u0645\u0621\u062a\u064a\u0646": Fraction(200),
     "\u0645\u0627\u0621\u062a\u064a\u0646": Fraction(200),
     "\u0645\u064a\u062a\u064a\u0646": Fraction(200),
@@ -16833,6 +16978,26 @@ _ITEM_NUM_WORDS = {
     "million": Fraction(1000000),
     "billion": Fraction(1000000000),
     "half": Fraction(1, 2), "quarter": Fraction(1, 4),
+    # candidate13 (attacks Q01/Q02): ordinal words are
+    # quantities (الأول/الثاني/الثالث = 1/2/3, first/second/
+    # third likewise) and Egyptian fraction spellings
+    # تلت/تمن read ثلث/ثمن (1/3, 1/8).
+    "الأول": Fraction(1), "الثاني": Fraction(2),
+    "الثالث": Fraction(3), "الرابع": Fraction(4),
+    "الخامس": Fraction(5), "السادس": Fraction(6),
+    "السابع": Fraction(7), "الثامن": Fraction(8),
+    "التاسع": Fraction(9), "العاشر": Fraction(10),
+    "اول": Fraction(1), "ثاني": Fraction(2),
+    "ثالث": Fraction(3), "رابع": Fraction(4),
+    "خامس": Fraction(5), "سادس": Fraction(6),
+    "سابع": Fraction(7), "ثامن": Fraction(8),
+    "تاسع": Fraction(9), "عاشر": Fraction(10),
+    "first": Fraction(1), "second": Fraction(2),
+    "third": Fraction(3), "fourth": Fraction(4),
+    "fifth": Fraction(5), "sixth": Fraction(6),
+    "seventh": Fraction(7), "eighth": Fraction(8),
+    "ninth": Fraction(9), "tenth": Fraction(10),
+    "تلت": Fraction(1, 3), "تمن": Fraction(1, 8),
 }
 _ITEM_UNITS = {}
 for _aliases, _factor, _base in (
@@ -16851,7 +17016,7 @@ for _aliases, _factor, _base in (
          Fraction(1000000), "\u062c\u0645"),
         (("\u0645\u062c\u0645", "mg"),
          Fraction(1, 1000), "\u062c\u0645"),
-        (("\u062c\u0646\u064a\u0647", "\u062c", "egp"),
+        (("\u062c\u0646\u064a\u0647", "\u062c", "egp", "le"),
          Fraction(1), "\u062c\u0646\u064a\u0647"),
         (("\u0642\u0631\u0634", "\u0642\u0631\u0648\u0634"),
          Fraction(1, 100), "\u062c\u0646\u064a\u0647"),
@@ -16951,7 +17116,7 @@ for _alias, (_factor, _base) in list(_ITEM_UNITS.items()):
 # thousand) and fraction-plural words after a number
 # (\u062b\u0644\u0627\u062b\u0647 \u0627\u0631\u0628\u0627\u0639 = 3/4, three quarters).
 _ITEM_MULTIPLIERS = {
-    "\u0645\u0627\u0621\u0647": 100, "\u0645\u064a\u0647": 100,
+    "\u0645\u0627\u0621\u0647": 100,
     "\u0627\u0644\u0641": 1000, "\u0627\u0644\u0627\u0641": 1000,
     "\u0645\u0644\u064a\u0648\u0646": 1000000,
     "\u0645\u0644\u064a\u0627\u0631": 1000000000,
@@ -17094,7 +17259,13 @@ def _item_name_key(name):
                 "\u0627\u062a\u0633\u0627\u0639", "\u0627\u0639\u0634\u0627\u0631",
                 "\u0627\u0642\u062f\u0627\u0645", "\u0627\u0645\u062a\u0627\u0631",
                 "\u0627\u0631\u0637\u0627\u0644", "\u0627\u0637\u0646\u0627\u0646",
-                "\u0627\u0632\u0648\u0627\u062c", "\u0627\u0645\u064a\u0627\u0644"}
+                "\u0627\u0632\u0648\u0627\u062c", "\u0627\u0645\u064a\u0627\u0644",
+                # candidate13 (attack Q01): ordinal words
+                # keep their article to reach the quantity
+                # loop (الأول is 1, not ول).
+                "الأول", "الثاني", "الثالث", "الرابع",
+                "الخامس", "السادس", "السابع", "الثامن",
+                "التاسع", "العاشر"}
     words = [w[2:] if len(w) >= 5
              and w.startswith("\u0627\u0644")
              and w not in _al_keep else w for w in words]
@@ -17112,6 +17283,100 @@ def _item_name_key(name):
             _merged.append(words[_i])
             _i += 1
     words = _merged
+    # candidate13 (attacks Q03-Q11): one menu reading in
+    # its many spellings folds before quantities parse.
+    # Letter elongation (كيييك/عصييير/برررجر) collapses a
+    # 3+ letter run to one letter (digits untouched).
+    # Transliteration (بيتزا/pizza), Egyptian synonyms
+    # (فراخ/دجاج, عيش/خبز, مقلية/محمرة), size words
+    # (كبير/large, حجم dropped before a size), modifier
+    # synonyms (بدون/خالي من, دايت/لايت, حار/سبايسي),
+    # containers (علبة/كانز, ازازة/زجاجة) and recipe
+    # measures (معلقة كبيرة = 15 مل, معلقة صغيرة = 5 مل)
+    # map to one token.  بالمائة/percent is the % marker
+    # (already a separator) and drops; ج م is ج.م, the
+    # جنيه abbreviation; a pack word عبوة before a
+    # quantity drops, and qty عبوات qty unit multiplies
+    # out (3 عبوات 500 مل = 1500 مل).
+    words = [re.sub(r"([^\d\W])\1{2,}", r"\1", w)
+             for w in words]
+    _syn = {
+        "بيتزا": "pizza", "برجر": "burger",
+        "سوشي": "sushi", "كولا": "cola",
+        "بيبسي": "pepsi", "شاورما": "shawarma",
+        "كشري": "koshari", "فلافل": "falafel",
+        "طعميه": "falafel", "فراخ": "دجاج",
+        "عيش": "خبز", "مقليه": "محمره",
+        "كبير": "large", "كبيره": "large",
+        "صغير": "small", "صغيره": "small",
+        "وسط": "medium", "متوسط": "medium",
+        "دايت": "لايت", "diet": "لايت",
+        "light": "لايت", "سبايسي": "حار",
+        "spicy": "حار", "بدون": "خاليمن",
+        "كانز": "علبه", "زجاجه": "ازازه",
+        "قزازه": "ازازه", "bottle": "ازازه",
+        "can": "علبه"}
+    _pre = []
+    _i = 0
+    while _i < len(words):
+        _w = words[_i]
+        _nxt = words[_i + 1] if _i + 1 < len(words) else None
+        if _w in ("معلقه", "ملعقه") and _nxt in (
+                "كبيره", "كبير", "صغيره", "صغير"):
+            _pre.extend(("15" if _nxt.startswith("كبير")
+                         else "5", "مل"))
+            _i += 2
+            continue
+        if _w in ("tablespoon", "tbsp"):
+            _pre.extend(("15", "مل")); _i += 1; continue
+        if _w in ("teaspoon", "tsp"):
+            _pre.extend(("5", "مل")); _i += 1; continue
+        if _w == "خالي" and _nxt == "من":
+            _pre.append("خاليمن"); _i += 2; continue
+        if _w == "في" and _nxt in ("الميه", "ميه",
+                                   "الماءه", "المايه"):
+            _i += 2; continue
+        if _w in ("بالماءه", "بالمايه", "بالمائه",
+                  "percent", "pct"):
+            _i += 1; continue
+        if _w == "ج" and _nxt == "م":
+            _pre.append("جنيه"); _i += 2; continue
+        if _w in ("حجم", "size") and _nxt is not None \
+                and _syn.get(_nxt, _nxt) in (
+                    "large", "small", "medium"):
+            _i += 1; continue
+        if _w in ("عبوه", "عبوات") and _nxt is not None \
+                and (re.fullmatch(
+                        r"\d+(?:\x01\d+)?(?:[xX]\d+"
+                        r"(?:\x01\d+)?)?", _nxt)
+                     or _nxt.lower() in _ITEM_NUM_WORDS):
+            _i += 1; continue
+        if re.fullmatch(r"\d+", _w) and _nxt in (
+                "عبوه", "عبوات") and _i + 3 < len(words) \
+                and re.fullmatch(r"\d+(?:\x01\d+)?",
+                                 words[_i + 2]) \
+                and words[_i + 3].lower() in _ITEM_UNITS:
+            _prod = Fraction(int(_w)) * Fraction(
+                words[_i + 2].replace("\x01", "."))
+            _pre.append(str(_prod.numerator)
+                        if _prod.denominator == 1
+                        else str(float(_prod)))
+            _i += 3
+            continue
+        _tok = _syn.get(_w, _w)
+        # candidate13 (attack Q07): a synonym root inside
+        # a compound (فراخمشويه, كوكاكولا) folds like the
+        # spaced token.
+        for _root, _canon in (("فراخ", "دجاج"),
+                              ("كولا", "cola"),
+                              ("بيتزا", "pizza"),
+                              ("برجر", "burger"),
+                              ("سوشي", "sushi"),
+                              ("شاورما", "shawarma")):
+            _tok = _tok.replace(_root, _canon)
+        _pre.append(_tok)
+        _i += 1
+    words = _pre
     # candidate10 (attacks M01-M04): unit aliases, exact unit
     # conversions, Arabic number words and fraction words
     # fold to one quantity in a base unit -- 500\u0645\u0644/500ml,
@@ -17169,6 +17434,22 @@ def _item_name_key(name):
         if _q is None and re.fullmatch(
                 r"0[xX][0-9a-fA-F]{1,12}", _w):
             _q = _qty(_w)
+        if _q is None:
+            # candidate13 (attacks Q01/Q03): pack
+            # multiplication (6x330 مل = 1980 مل,
+            # 2x1 لتر = 2000 مل) and English ordinal
+            # suffixes (1st/2nd/3rd = 1/2/3).
+            _pm = re.fullmatch(
+                r"(\d+(?:\x01\d+)?)[xX]"
+                r"(\d+(?:\x01\d+)?)", _w)
+            _om = re.fullmatch(r"(\d+)(?:st|nd|rd|th)",
+                               _w.lower())
+            if _pm:
+                _q = Fraction(_pm.group(1).replace(
+                    "\x01", ".")) * Fraction(
+                    _pm.group(2).replace("\x01", "."))
+            elif _om:
+                _q = Fraction(int(_om.group(1)))
         if _q is None and _w in ("\u0627\u062d\u062f",
                                  "\u0627\u062d\u062f\u064a",
                                  "\u0627\u062b\u0646\u0627",
@@ -17251,6 +17532,15 @@ def _item_name_key(name):
                     _i += 1
                     continue
                 break
+            # candidate13 (attack Q03): spaced pack
+            # multiplication (6 x 330 مل = 1980 مل).
+            if _i + 2 < len(words) \
+                    and words[_i + 1] in ("x", "X") \
+                    and re.fullmatch(
+                        r"\d+(?:\x01\d+)?", words[_i + 2]):
+                _q = _q * Fraction(
+                    words[_i + 2].replace("\x01", "."))
+                _i += 2
             # candidate12-r1 (attack P07): \u0627\u0644\u0627
             # subtraction before the unit (\u0648\u0627\u062d\u062f
             # \u0627\u0644\u0627 \u0631\u0628\u0639 \u0643\u064a\u0644\u0648 = 0.75 \u0643\u064a\u0644\u0648).
@@ -17276,6 +17566,16 @@ def _item_name_key(name):
                             and (_sub < 1 or _sub < _q):
                         _q = _q - _sub
                         _i += 2
+                # candidate13 (attack Q02): unit-and-a-
+                # fraction (1 كيلو ونص = 1500 جم).
+                if _i + 1 < len(words) \
+                        and words[_i + 1].startswith("\u0648") \
+                        and len(words[_i + 1]) > 1:
+                    _add = _ITEM_NUM_WORDS.get(
+                        words[_i + 1][1:].lower())
+                    if _add is not None and 0 < _add < 1:
+                        _q = _q + _add
+                        _i += 1
                 _out_words.append(str(_q * _factor) + _base)
                 _i += 1
             else:
@@ -17298,6 +17598,17 @@ def _item_name_key(name):
                 if _sub is not None and 0 < _sub < 1:
                     _q = _q - _sub
                     _i += 2
+            # candidate13 (attack Q02): bare unit-and-a-
+            # fraction (كيلو ونص = 1500 جم, دسته ونص =
+            # 18 قطعه).
+            if _i + 1 < len(words) \
+                    and words[_i + 1].startswith("\u0648") \
+                    and len(words[_i + 1]) > 1:
+                _add = _ITEM_NUM_WORDS.get(
+                    words[_i + 1][1:].lower())
+                if _add is not None and 0 < _add < 1:
+                    _q = _q + _add
+                    _i += 1
             _out_words.append(str(_q * _factor) + _base)
             _i += 1
             continue
@@ -17319,9 +17630,12 @@ def _item_name_key(name):
         _out_words.append(_w)
         _i += 1
     words = _out_words
-    key = " ".join(words)
+    # candidate13 (attack Q07): compound spacing is not
+    # a second reading (كوكاكولا/كوكا كولا, عصيربرتقال/
+    # عصير برتقال) -- the comparison key carries no
+    # spaces at all.
+    key = "".join(words)
     key = key.replace("\x00", "/").replace("\x01", ".")
-    key = re.sub(r"(\d) (?=[^\d\s])", r"\1", key)
     return key
 
 
