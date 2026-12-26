@@ -4009,19 +4009,44 @@ def _strict_json(raw: bytes):
                 # else: a whole string token, skipped
     def no_dupes(pairs):
         obj = {}
+        seen = set()
         for k, v in pairs:
-            if k in obj:
+            # hardening-ab0810 (AB10): a duplicate is a
+            # unicode-equivalent key, not only a byte-equal
+            # one -- NFC/NFD (and NFKC forms: ligature,
+            # fullwidth) in one object are one key to a
+            # normalizing parser and two here, a parser
+            # differential.  Spellings stay distinct as
+            # separate objects (AB07/canonical unchanged);
+            # only coexisting equivalents refuse.  ASCII
+            # keys are NFKC-identical, so they skip the
+            # normalize call on the hot path.
+            norm = k if k.isascii() else \
+                unicodedata.normalize("NFKC", k)
+            if norm in seen:
                 raise ValueError("duplicate key")
+            seen.add(norm)
             obj[k] = v
         return obj
     def finite_float(text):
-        # parse_constant catches NaN/Infinity literals, but overflow
-        # (1e999) silently becomes inf: non-finite values must never
-        # enter protocol/state structures.
-        value = float(text)
-        if value in (float("inf"), float("-inf")):
-            raise ValueError("non-finite number")
-        return value
+        # hardening-ab0810 (AB08): every non-integer number
+        # form refuses, not only non-finite ones.  canonical()
+        # refuses floats outright (frozen60 F9), so accepting
+        # a finite 1e2/100.0 here let a signed message parse
+        # into a value this stack can never re-encode while
+        # another stack reads it as the integer 100 -- a
+        # parser differential.  This widens the old rule
+        # (1e999/NaN/Infinity still refuse, via here and
+        # parse_constant); no accepted form is removed that
+        # canonical() could ever have produced.
+        raise ValueError("non-integer number")
+    def strict_int(text):
+        # hardening-ab0810 (AB08): -0 is the one integer
+        # spelling canonical() never produces (it emits 0);
+        # refuse it so one value keeps one spelling.
+        if text == "-0":
+            raise ValueError("non-canonical number")
+        return int(text)
     # candidate4 (attack E4): wire/state JSON is UTF-8 only.  Passing
     # bytes to json.loads lets it sniff UTF-16/32 and strip BOMs -- a
     # parser differential in a function named strict.  Decode UTF-8
@@ -4035,6 +4060,7 @@ def _strict_json(raw: bytes):
     try:
         _parsed = json.loads(text, object_pairs_hook=no_dupes,
                           parse_float=finite_float,
+                          parse_int=strict_int,
                           parse_constant=lambda c: (_ for _ in ()).throw(
                               ValueError("bad constant")))
     except RecursionError:
