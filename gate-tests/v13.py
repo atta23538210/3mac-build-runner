@@ -2337,8 +2337,18 @@ def _canonical_check(obj, depth=0, budget=None):
         for k, v in obj.items():
             if type(k) is not str:
                 raise ValueError("canonical: non-string key")
-            if any(ch >= "\ue000" for ch in k):
-                needs = True
+            # candidate16 (attack S17): UTF-16 order
+            # differs from code-point order only when an
+            # astral key (lead surrogate D800-DBFF) and a
+            # high-BMP key (>= U+E000) coexist; a high-BMP
+            # key alone sorted identically either way, yet
+            # forced the recursive Python encoder (~6x).
+            if len(budget) > 4:
+                if any(ch >= "\U00010000" for ch in k):
+                    budget[3] = True
+                if any("\ue000" <= ch < "\U00010000"
+                       for ch in k):
+                    budget[4] = True
             _canonical_check(k, depth + 1, budget)
             needs = _canonical_check(v, depth + 1, budget) or needs
         return needs
@@ -2356,8 +2366,9 @@ def canonical(obj, budget_nodes=100000) -> bytes:
         else MAX_STATE_BYTES
     _str_cap = MAX_MSG if _byte_cap <= 2 * MAX_MSG \
         else _byte_cap
-    _needs_utf16 = _canonical_check(
-        obj, budget=[budget_nodes, _byte_cap, _str_cap])
+    _budget = [budget_nodes, _byte_cap, _str_cap, False, False]
+    _canonical_check(obj, budget=_budget)
+    _needs_utf16 = _budget[3] and _budget[4]
     if not _needs_utf16:
         return json.dumps(obj, sort_keys=True,
                           separators=(",", ":"),
@@ -2582,7 +2593,19 @@ def _region_key(v):
     for _a, _b in (("شمال شرق", "شمالشرق"),
                    ("جنوب شرق", "جنوبشرق"),
                    ("شمال غرب", "شمالغرب"),
-                   ("جنوب غرب", "جنوبغرب")):
+                   ("جنوب غرب", "جنوبغرب"),
+                   # candidate16 (attack S14): reversed
+                   # compass order is the same region
+                   # (شرق شمال = شمالشرق, غرب جنوب =
+                   # جنوبغرب, شرق جنوب = جنوبشرق).
+                   ("شرق شمال", "شمالشرق"),
+                   ("شرقشمال", "شمالشرق"),
+                   ("غرب جنوب", "جنوبغرب"),
+                   ("غربجنوب", "جنوبغرب"),
+                   ("شرق جنوب", "جنوبشرق"),
+                   ("شرقجنوب", "جنوبشرق"),
+                   ("غرب شمال", "شمالغرب"),
+                   ("غربشمال", "شمالغرب")):
         key = key.replace(_a, _b)
     return key
 
@@ -2713,6 +2736,25 @@ def _address_ok(v):
         return False
     if any(re.fullmatch(r"[IVXLCDM]{1,15}", w)
            for w in _words):
+        return False
+    # candidate16 (attacks S12/S13): دور ارضي is دور 0 in
+    # words, and a lowercase/mixed Roman numeral after a
+    # generic noun (عماره v, دور iii, شقه x) is the same
+    # second spelling the uppercase refusal above closes
+    # -- the canonical address is numeric.  A standalone
+    # lowercase token (the gate address "x") is not a
+    # numeral position and stays valid.
+    if any(w in ("ارضي", "ground") for w in _words):
+        return False
+    _generic_nouns = {"عماره", "منزل", "بيت", "دور", "شقه",
+                      "شارع", "ميدان", "حي", "منطقه",
+                      "مدينه", "building", "floor",
+                      "apartment", "flat", "street",
+                      "square", "district", "city"}
+    if any(_words[_i].lower() in _generic_nouns
+           and re.fullmatch(r"[ivxlcdm]{1,15}",
+                            _words[_i + 1].lower())
+           for _i in range(len(_words) - 1)):
         return False
     _rank = {"مدينه": 0, "city": 0, "منطقه": 1,
              "district": 1, "حي": 2, "قريه": 2,
@@ -3024,6 +3066,12 @@ def _normalize_paired_addrs(paired_addrs):
         # string or a [host] / [host, port] pair -- extra
         # elements (and a non-port second element) are refused,
         # not silently dropped.
+        # candidate16 (attack S15): a paired port scopes
+        # the pairing to that port -- [host, 8080] must
+        # not open every other port on the host.  The
+        # entry is kept as a (host, port) tuple; a plain
+        # host (or [host]) pairs the host on any port.
+        _pair_port = None
         if isinstance(entry, (list, tuple)):
             if len(entry) not in (1, 2):
                 raise ValueError("bad paired_addrs")
@@ -3031,6 +3079,8 @@ def _normalize_paired_addrs(paired_addrs):
                                     or not 1 <= entry[1] <= 65535):
                 raise ValueError("bad paired_addrs")
             host = entry[0]
+            if len(entry) == 2:
+                _pair_port = entry[1]
         else:
             host = entry
         if type(host) is not str:
@@ -3047,14 +3097,18 @@ def _normalize_paired_addrs(paired_addrs):
             # numeric zone, so pairing fe80::1%01 also pairs the
             # same interface spelled fe80::1%1 (and vice versa
             # via _valid_addr canonicalizing its side too).
-            hosts.add("%s%%%s" % (ipaddress.ip_address(_base),
-                                  _canon_zone(_zone)))
+            _zh = "%s%%%s" % (ipaddress.ip_address(_base),
+                              _canon_zone(_zone))
+            hosts.add((_zh, _pair_port)
+                      if _pair_port is not None else _zh)
             continue
         # candidate7 (attack A17): paired identity is the IP,
         # not its spelling -- expanded/mapped/uppercase forms
         # of one host pair that host.
         _mapped = getattr(_ip, "ipv4_mapped", None)
-        hosts.add(str(_mapped if _mapped is not None else _ip))
+        _ch = str(_mapped if _mapped is not None else _ip)
+        hosts.add((_ch, _pair_port)
+                  if _pair_port is not None else _ch)
     return frozenset(hosts)
 
 
@@ -3107,9 +3161,15 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
     # or not -- pairing trusts a host to run a 3Mac
     # peer, not to receive traffic on its service ports.
     if addr_mode == "production" and port in (
-            2375, 2376, 2379, 2380, 3306, 5432, 5672,
-            6379, 6380, 9200, 9300, 11211, 15672,
-            27017, 27018, 50070, 50075):
+            1433, 1521, 2181, 2375, 2376, 2379, 2380,
+            3306, 5432, 5601, 5672, 5984, 6379, 6380,
+            7001, 7474, 8086, 8161, 9042, 9090, 9200,
+            9300, 11211, 15672, 26379, 27017, 27018,
+            28017, 50070, 50075):
+        # candidate16 (attack S16): Cassandra/CouchDB/
+        # Neo4j/InfluxDB/Prometheus/ZooKeeper and kin
+        # join the R15 service-port list (a list, so
+        # never exhaustive by nature).
         return False
     if "%" in host:
         # candidate11-r1 (attack N17): a link-local host with
@@ -3131,6 +3191,10 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
         # and the reverse, even if paired_hosts was handed in
         # raw instead of through _normalize_paired_addrs.
         def _paired_zone_key(h):
+            if isinstance(h, (list, tuple)) and len(h) == 2:
+                if h[1] != port:
+                    return None
+                h = h[0]
             if type(h) is str and "%" in h:
                 _hb, _, _hz = h.partition("%")
                 try:
@@ -3144,6 +3208,17 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        return False
+    # candidate16 (attack S20): one canonical endpoint
+    # spelling -- expanded/zero-padded/uppercase IPv6
+    # forms of one host were separately accepted beacon
+    # addresses (endpoint identity split).  The mapped
+    # dotted form (::ffff:8.8.8.8) stays as the second
+    # established spelling; zone hosts returned above.
+    _mapped0 = getattr(ip, "ipv4_mapped", None)
+    if host != str(ip) and not (
+            _mapped0 is not None
+            and host == "::ffff:%s" % _mapped0):
         return False
     # SSRF guard: never connect to unspecified/multicast/link-local
     # (incl. cloud metadata 169.254.169.254) or reserved/broadcast.
@@ -3189,6 +3264,11 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
             return False
         if target.is_loopback or target.is_private:
             def _paired_key(h):
+                if isinstance(h, (list, tuple)) \
+                        and len(h) == 2:
+                    if h[1] != port:
+                        return None
+                    h = h[0]
                 try:
                     _hip = ipaddress.ip_address(h)
                 except (ValueError, TypeError):
@@ -4449,7 +4529,13 @@ class _Server:
             if group is not None and meta[0] != group:
                 continue
             if len(meta) > 4 and meta[4]:
-                if partial_at is None or meta[1] < partial_at:
+                # candidate16 (attacks U04/U06): among
+                # partials the NEWEST is evicted first --
+                # the oldest partial is the honest
+                # request already in flight, and a
+                # 1-byte flood must displace its own
+                # newest arrivals, not the honest one.
+                if partial_at is None or meta[1] > partial_at:
                     partial, partial_at = conn, meta[1]
                 continue
             if fallback_at is None or meta[1] < fallback_at:
@@ -7681,6 +7767,7 @@ class Phone:
         # burst+reserve entries per window.
         self._challenge_sources = {}
         self._challenge_reserve_at = []
+        self._challenge_pending = {}
         # v13.22-fixC (round-3 M7): per-requester buckets for SIGNED
         # probe challenges (see _probe_rate_allow): the old single
         # shared probe bucket let one key flood 10 signed challenges
@@ -10257,6 +10344,14 @@ class Phone:
                         k: t for k, t in
                         self._challenge_sources.items()
                         if now_m - t < CHALLENGE_BURST_WINDOW_S}
+                    _pending = getattr(
+                        self, "_challenge_pending", None)
+                    if _pending is None:
+                        _pending = self._challenge_pending = {}
+                    for _k in [k for k, t in _pending.items()
+                               if now_m - t
+                               >= CHALLENGE_BURST_WINDOW_S]:
+                        _pending.pop(_k, None)
                     _src_signed = _src in self._challenge_sources
                     _cooling = now_m < \
                         self._challenge_cooldown_until
@@ -10274,13 +10369,39 @@ class Phone:
                         self._challenge_sources[_src] = now_m
                     elif not _src_signed and len(
                             self._challenge_reserve_at) < \
-                            CHALLENGE_RESERVE_BURST:
+                            CHALLENGE_RESERVE_BURST - 8:
                         # Fresh source: one reserve
                         # signature even while the flood
-                        # sources cool down (Q14).
+                        # sources cool down (Q14).  Only
+                        # all but 8 of the reserve is immediate:
+                        # candidate16 (attack U15) a
+                        # rotating-source flood drained the
+                        # whole reserve one fresh source at
+                        # a time, leaving none for the
+                        # honest fresh source after it.
                         self._challenge_reserve_at.append(now_m)
                         self._challenge_sources[_src] = now_m
+                        _pending.pop(_src, None)
+                    elif not _src_signed \
+                            and _src in _pending \
+                            and now_m - _pending[_src] >= 0.1 \
+                            and len(self._challenge_reserve_at) \
+                            < CHALLENGE_RESERVE_BURST:
+                        # Second tranche: a source that was
+                        # refused and RETRIES after a beat
+                        # (the honest client) draws the
+                        # held-back half; single-shot
+                        # rotating flood sources never do.
+                        self._challenge_reserve_at.append(now_m)
+                        self._challenge_sources[_src] = now_m
+                        _pending.pop(_src, None)
                     else:
+                        if not _src_signed \
+                                and _src not in _pending:
+                            while len(_pending) >= 8192:
+                                _pending.pop(
+                                    next(iter(_pending)))
+                            _pending[_src] = now_m
                         if _src_signed:
                             self._challenge_cooldown_until = \
                                 now_m + CHALLENGE_COOLDOWN_S
@@ -15455,6 +15576,19 @@ class Phone:
                             break
                     continue
                 line = raw_line.decode("utf-8", "replace")
+                # candidate16 (attack T12): an editor /
+                # file transfer that adds a BOM or CRLF
+                # endings must not make every pending
+                # record unreadable -- framing is
+                # normalized, the record itself is still
+                # fully validated below.
+                if total == len(raw_line) \
+                        and line.startswith("\ufeff"):
+                    line = line[1:]
+                if line.endswith("\r\n"):
+                    line = line[:-2] + "\n"
+                elif line.endswith("\r"):
+                    line = line[:-1]
                 if not line.strip():
                     continue
                 if len(line) > MAX_MSG:
@@ -15550,8 +15684,26 @@ class Phone:
         _bad = getattr(self, "_refresh_bad_beacons", None)
         if _bad is None:
             _bad = self._refresh_bad_beacons = {}
-        by_id = {}
-        for b in beacons:
+        # candidate16 (attacks U01/U02): targeted garbage
+        # carrying a needed identity paid a full floored
+        # verify each (128 x ~23ms = ~3s), and expired
+        # garbage -- a cheap shape reject that also paid
+        # the floor -- flooded the negative cache and
+        # evicted the expensive entries it exists for.
+        # Now: shape-invalid beacons are refused cheaply
+        # and never cached; shape-valid candidates are
+        # ordered per identity by (seq, position)
+        # descending and verified locally without the
+        # network timing floor (refresh is a local
+        # computation, not a signing oracle), under a
+        # total budget of 4 verifies per call, round-
+        # robin across identities.  The first valid
+        # beacon per identity is its highest-seq valid
+        # candidate in the verified prefix, so the rest
+        # of that identity is skipped.
+        _groups = {}
+        _seen_digest = set()
+        for _idx, b in enumerate(beacons):
             if not isinstance(b, dict) \
                     or b.get("peer_id") not in _needed:
                 continue
@@ -15559,18 +15711,48 @@ class Phone:
                 _digest = sha256_hex(canonical(b))
             except _EXPECTED_ERRORS:
                 continue
-            if _digest in _bad:
+            if _digest in _bad or _digest in _seen_digest:
                 continue
-            if beacon_ok(b, self.addr_mode, self._paired_hosts):
-                old = by_id.get(b["peer_id"])
-                # highest seq wins: replaying an older unexpired
-                # beacon must not redirect to a stale address
-                if old is None or b["seq"] > old["seq"]:
-                    by_id[b["peer_id"]] = _snapshot(b)
-            else:
-                if len(_bad) >= 4096:
-                    _bad.pop(next(iter(_bad)))
-                _bad[_digest] = True
+            _seen_digest.add(_digest)
+            if not _beacon_shape_ok(b, self.addr_mode,
+                                    self._paired_hosts):
+                continue
+            _groups.setdefault(b["peer_id"], []).append(
+                (b["seq"], _idx, b, _digest))
+        for _cands in _groups.values():
+            _cands.sort(key=lambda _c: (_c[0], _c[1]),
+                        reverse=True)
+        by_id = {}
+        _verified = 0
+        _round = 0
+        while _verified < 4:
+            _progress = False
+            for _pid, _cands in _groups.items():
+                if _verified >= 4:
+                    break
+                if _pid in by_id or _round >= len(_cands):
+                    continue
+                _progress = True
+                _seq, _idx, b, _digest = _cands[_round]
+                _verified += 1
+                _body = {k: v for k, v in b.items()
+                         if k != "sig"}
+                try:
+                    _ok = _is_sig(b.get("sig")) and \
+                        _verify_uncached(
+                            b["pub"], _signed_bytes(_body),
+                            b["sig"])
+                except _EXPECTED_ERRORS:
+                    _ok = False
+                if _ok:
+                    by_id[_pid] = _snapshot(b)
+                else:
+                    if len(_bad) >= 4096:
+                        _bad.pop(next(iter(_bad)))
+                    _bad[_digest] = True
+            if not _progress:
+                break
+            _round += 1
         out = _snapshot(record)
         if rest_id in by_id:
             out["restaurant_addr"] = by_id[rest_id]["addr"]
@@ -17238,7 +17420,12 @@ for _aliases, _factor, _base in (
         (("ثانيه", "ثواني", "second", "seconds", "sec"),
          Fraction(1, 60), "دقيقه"),
         (("يوم", "ايام", "day", "days"),
-         Fraction(1440), "دقيقه")):
+         Fraction(1440), "دقيقه"),
+        # candidate16 (attack S05): Fahrenheit is the
+        # temperature base; Celsius converts affinely
+        # in _item_name_key (100 مئويه = 212 فهرنهايت).
+        (("فهرنهايت", "fahrenheit"),
+         Fraction(1), "فهرنهايت")):
     for _alias in _aliases:
         _ITEM_UNITS[_alias] = (_factor, _base)
 _ITEM_PLURAL_SKIP = {"\u0632\u0648\u062c", "\u062c\u0648\u0632",
@@ -17285,6 +17472,56 @@ _ITEM_FRACTION_PLURALS = {
     "halves": 2, "thirds": 3, "quarters": 4,
     "eighths": 8,
 }
+
+
+# candidate16 (attack S10): compound-vs-spaced after
+# token sorting -- عصيربرتقال must key like عصير برتقال
+# even though sorting the spaced form moves it.  A
+# compound token that segments fully into known menu
+# words splits before sorting.
+_ITEM_COMPOUND_WORDS = {
+    "كيك", "شوكولاته", "عصير", "برتقال", "تفاح",
+    "مانجو", "فراوله", "موز", "ليمون", "نعناع", "شاي",
+    "قهوه", "اخضر", "احمر", "ابيض", "اسود", "جبنه",
+    "pizza", "burger", "sushi", "cola", "pepsi",
+    "shawarma", "koshari", "falafel", "كوكا", "كولا",
+    "بيبسي", "سفن", "فانتا", "سبرايت", "دجاج", "فراخ",
+    "لحم", "لحمه", "سمك", "جمبري", "رز", "ارز",
+    "مكرونه", "بطاطس", "سلطه", "شوربه", "خبز", "عيش",
+    "فول", "طعميه", "فلافل", "كشري", "شاورما", "كباب",
+    "كفته", "مشوي", "مشويه", "مقلي", "مقليه", "محمر",
+    "محمره", "حار", "سبايسي", "لايت", "دايت", "كبير",
+    "كبيره", "صغير", "صغيره", "وسط", "متوسط", "سكر",
+    "ملح", "حليب", "لبن", "زبادي", "عسل", "تمر",
+    "مكسرات", "بندق", "لوز", "فستق", "كراميل",
+    "فانيليا", "كريمه", "صوص", "ثوم", "بصل", "طماطم",
+    "خيار", "خس", "جزر", "ذره", "فلفل", "زيتون",
+    "مشروم", "بيض", "زبده", "سمنه", "دقيق", "كاكاو",
+    "نسكافيه", "كابتشينو", "لاتيه", "موكا", "ايس",
+    "large", "small", "medium", "xlarge", "باربكيو",
+    "علبه", "كانز", "ازازه", "زجاجه", "خاليمن",
+}
+
+
+def _segment_compound(token):
+    if len(token) < 6 or token[:1].isdigit():
+        return [token]
+    # DP segmentation into >=2 known words, each >=3
+    # chars; longest-first parts preferred.
+    _n = len(token)
+    _best = [None] * (_n + 1)
+    _best[0] = []
+    for _i in range(_n):
+        if _best[_i] is None:
+            continue
+        for _j in range(_n, _i + 2, -1):
+            _part = token[_i:_j]
+            if _part in _ITEM_COMPOUND_WORDS \
+                    and _best[_j] is None:
+                _best[_j] = _best[_i] + [_part]
+    if _best[_n] and len(_best[_n]) >= 2:
+        return _best[_n]
+    return [token]
 
 
 def _item_name_key(name):
@@ -17335,6 +17572,68 @@ def _item_name_key(name):
             r"(\d{1,9})\s*\+\s*(\d{1,9})",
             lambda m: str(int(m.group(1))
                           + int(m.group(2))), name)
+        if _folded == name:
+            break
+        name = _folded
+    # candidate16 (attacks S01/S03/S04/S05/S07): the
+    # remaining arithmetic/unit spellings are quantities
+    # too.  Clock H:MM is minutes (1:30 ساعه = 90
+    # دقيقه); percent is a fraction (50% = نصف);
+    # Celsius converts affinely to Fahrenheit (100
+    # مئويه / 100c = 212 فهرنهايت / 212f); a descending
+    # minus expression and ناقص subtract (5-2 / 5 ناقص
+    # 2 = 3 -- an ascending pair stays the R04 range);
+    # * and • multiply (2*3 / 2•3 = 6).
+    def _clock_fold(m):
+        return " %d دقيقه " % (
+            int(m.group(1)) * 60 + int(m.group(2)))
+    name = re.sub(
+        r"(\d{1,3}):([0-5]\d)"
+        r"(?:\s*(?:ساعه|ساعات|hour|hours|hr|hrs))?",
+        _clock_fold, name)
+
+    def _pct_fold(m):
+        _f = Fraction(m.group(1)) / 100
+        return " %d\x00%d " % (_f.numerator,
+                                _f.denominator)
+    name = re.sub(
+        r"(\d+(?:\.\d+)?)\s*(?:%|٪|بالمائه|بالمايه"
+        r"|بالماءه|بالمائة|percent|pct)",
+        _pct_fold, name)
+
+    def _temp_c_fold(m):
+        _f = Fraction(m.group(1)) * Fraction(9, 5) + 32
+        if _f.denominator == 1:
+            return " %d فهرنهايت " % _f.numerator
+        return " %d\x00%d فهرنهايت " % (
+            _f.numerator, _f.denominator)
+    name = re.sub(
+        r"(-?\d+(?:\.\d+)?)\s*(?:درجه\s*)?"
+        r"(?:مئويه|مئوية|سيلزيوس|celsius|°c|℃)",
+        _temp_c_fold, name)
+    name = re.sub(r"(-?\d+(?:\.\d+)?)c(?![a-zA-Z])",
+                  _temp_c_fold, name)
+    name = re.sub(
+        r"(-?\d+(?:\.\d+)?)\s*"
+        r"(?:فهرنهايت|fahrenheit|°f|℉)",
+        r" \1 فهرنهايت ", name)
+    name = re.sub(r"(-?\d+(?:\.\d+)?)f(?![a-zA-Z])",
+                  r" \1 فهرنهايت ", name)
+    name = re.sub(
+        r"(\d{1,9})\s+(?:ناقص|minus)\s+(\d{1,9})",
+        lambda m: str(int(m.group(1))
+                      - int(m.group(2))), name)
+    name = re.sub(
+        r"(\d{1,9})\s*[-−–—]\s*(\d{1,9})",
+        lambda m: str(int(m.group(1))
+                      - int(m.group(2)))
+        if int(m.group(1)) > int(m.group(2))
+        else m.group(0), name)
+    for _ in range(8):
+        _folded = re.sub(
+            r"(\d{1,9})\s*[*•·]\s*(\d{1,9})",
+            lambda m: str(int(m.group(1))
+                          * int(m.group(2))), name)
         if _folded == name:
             break
         name = _folded
@@ -17570,14 +17869,22 @@ def _item_name_key(name):
                               ("سوشي", "sushi"),
                               ("شاورما", "shawarma")):
             _tok = _tok.replace(_root, _canon)
-        _pre.append(_tok)
+        _pre.extend(_segment_compound(_tok))
         _i += 1
     # candidate15 (attack R06): a repeated token
-    # (كيك كيك/عصير عصير) is the same reading once --
-    # consecutive duplicates of a non-digit word fold.
-    words = [_w for _j, _w in enumerate(_pre)
-             if _j == 0 or _w != _pre[_j - 1]
-             or _w[:1].isdigit()]
+    # (كيك كيك/عصير عصير) is the same reading once.
+    # candidate16 (attack S09): the repeat need not be
+    # consecutive (كيك شوكولاته كيك = كيك شوكولاته) --
+    # any repeated non-digit token folds to its first
+    # occurrence.
+    _seen_tok = set()
+    words = []
+    for _w in _pre:
+        if not _w[:1].isdigit():
+            if _w in _seen_tok:
+                continue
+            _seen_tok.add(_w)
+        words.append(_w)
     # candidate10 (attacks M01-M04): unit aliases, exact unit
     # conversions, Arabic number words and fraction words
     # fold to one quantity in a base unit -- 500\u0645\u0644/500ml,
@@ -17591,6 +17898,13 @@ def _item_name_key(name):
             # (0x3e8 == 1000), bounded length.
             if re.fullmatch(r"0[xX][0-9a-fA-F]{1,12}", token):
                 return Fraction(int(token, 16))
+            # candidate16 (attack S08): binary/octal
+            # numerals are quantities like hex
+            # (0b1010 = 10, 0o17 = 15), bounded length.
+            if re.fullmatch(r"0[bB][01]{1,32}", token):
+                return Fraction(int(token, 2))
+            if re.fullmatch(r"0[oO][0-7]{1,16}", token):
+                return Fraction(int(token, 8))
             if "\x00" in token:
                 _a, _b = token.split("\x00")
                 return Fraction(int(_a), int(_b))
@@ -17633,7 +17947,8 @@ def _item_name_key(name):
         if _q is None:
             _q = _sci_qty(_w)
         if _q is None and re.fullmatch(
-                r"0[xX][0-9a-fA-F]{1,12}", _w):
+                r"0[xX][0-9a-fA-F]{1,12}"
+                r"|0[bB][01]{1,32}|0[oO][0-7]{1,16}", _w):
             _q = _qty(_w)
         if _q is None:
             # candidate13 (attacks Q01/Q03): pack
@@ -17760,6 +18075,23 @@ def _item_name_key(name):
                 _factor, _base = _ITEM_UNITS[
                     words[_i + 1].lower()]
                 _i += 1
+                # candidate16 (attack S06): squared /
+                # cubed length units convert by the
+                # dimension (1 متر مربع = 10000 سم
+                # مربع; 1000 سم مكعب = 1000 مل = 1
+                # لتر, since 1 سم³ = 1 مل).
+                if _i + 1 < len(words) and words[_i + 1] in (
+                        "مربع", "مربعه", "مكعب", "مكعبه"):
+                    if words[_i + 1].startswith("مربع"):
+                        _factor = _factor ** 2
+                        _base = _base + "مربع"
+                    elif _base == "سم":
+                        _factor = _factor ** 3
+                        _base = "مل"
+                    else:
+                        _factor = _factor ** 3
+                        _base = _base + "مكعب"
+                    _i += 1
                 if _i + 2 < len(words) \
                         and words[_i + 1] == "\u0627\u0644\u0627":
                     _sub = _word_qty(words[_i + 2])
@@ -17793,6 +18125,18 @@ def _item_name_key(name):
             # abbreviations stay distinguishing.
             _q = Fraction(1)
             _factor, _base = _ITEM_UNITS[_w.lower()]
+            if _i + 1 < len(words) and words[_i + 1] in (
+                    "مربع", "مربعه", "مكعب", "مكعبه"):
+                if words[_i + 1].startswith("مربع"):
+                    _factor = _factor ** 2
+                    _base = _base + "مربع"
+                elif _base == "سم":
+                    _factor = _factor ** 3
+                    _base = "مل"
+                else:
+                    _factor = _factor ** 3
+                    _base = _base + "مكعب"
+                _i += 1
             if _i + 2 < len(words) \
                     and words[_i + 1] == "\u0627\u0644\u0627":
                 _sub = _word_qty(words[_i + 2])
@@ -17815,6 +18159,7 @@ def _item_name_key(name):
             continue
         _m = re.fullmatch(
             r"(0[xX][0-9a-fA-F]{1,12}"
+            r"|0[bB][01]{1,32}|0[oO][0-7]{1,16}"
             r"|\d+(?:\x01\d+)?(?:\x00\d+)?"
             r"|\d+(?:\x01\d+)?[eE][+-]?\d+)"
             r"([^\d\x00\x01+#]+)", _w)
@@ -17825,6 +18170,18 @@ def _item_name_key(name):
             if _q is not None:
                 _factor, _base = _ITEM_UNITS[
                     _m.group(2).lower()]
+                if _i + 1 < len(words) and words[_i + 1] in (
+                        "مربع", "مربعه", "مكعب", "مكعبه"):
+                    if words[_i + 1].startswith("مربع"):
+                        _factor = _factor ** 2
+                        _base = _base + "مربع"
+                    elif _base == "سم":
+                        _factor = _factor ** 3
+                        _base = "مل"
+                    else:
+                        _factor = _factor ** 3
+                        _base = _base + "مكعب"
+                    _i += 1
                 _out_words.append(str(_q * _factor) + _base)
                 _i += 1
                 continue
@@ -17901,6 +18258,18 @@ def _items_subtotal(items):
         if subtotal > MAX_MONEY_PIASTERS:
             return None
     return subtotal
+
+
+# candidate16 (attack S19): one quote_id, one quote.
+# Two distinct restaurant-signed quotes sharing a
+# quote_id both validated, while single-use consumption
+# is keyed by quote_id alone -- the second was blocked
+# or ambiguous.  The first fully-valid quote seen for
+# (restaurant_pub, quote_id) pins its content
+# fingerprint; a different quote reusing the id is
+# refused.  Bounded FIFO; legacy state loads exempt.
+_QUOTE_ID_REGISTRY = {}
+_QUOTE_ID_LOCK = threading.Lock()
 
 
 def _valid_quote(quote, order, subtotal, restaurant_pub=None,
@@ -18026,9 +18395,31 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                     or quote["expiry"] < now:
                 return False
         body = {k: v for k, v in quote.items() if k != "sig"}
-        return _is_sig(quote.get("sig")) and verify_body(
-            quote["restaurant_pub"], body, quote["sig"],
-            allow_legacy=allow_legacy)
+        if not (_is_sig(quote.get("sig")) and verify_body(
+                quote["restaurant_pub"], body, quote["sig"],
+                allow_legacy=allow_legacy)):
+            return False
+        if not allow_legacy:
+            _fp = sha256_hex(canonical(body))
+            _key = (quote["restaurant_pub"],
+                    quote["quote_id"])
+            with _QUOTE_ID_LOCK:
+                _now = now_s()
+                for _k in [k for k, (_f, _e)
+                           in _QUOTE_ID_REGISTRY.items()
+                           if _e + COMMIT_MAX_AGE
+                           + CLOCK_SKEW < _now]:
+                    _QUOTE_ID_REGISTRY.pop(_k, None)
+                _old = _QUOTE_ID_REGISTRY.get(_key)
+                if _old is not None and _old[0] != _fp:
+                    return False
+                if _old is None:
+                    while len(_QUOTE_ID_REGISTRY) >= 8192:
+                        _QUOTE_ID_REGISTRY.pop(
+                            next(iter(_QUOTE_ID_REGISTRY)))
+                    _QUOTE_ID_REGISTRY[_key] = (
+                        _fp, quote["expiry"])
+        return True
     except _EXPECTED_ERRORS:
         return False
 
