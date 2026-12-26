@@ -106,8 +106,10 @@ class L12aProbeATest(_ProbeBase):
             mp.stop()
             mp2 = MeetingPoint("mp", state_path=sp)
             try:
-                self.assertFalse(mp2._beacons_degraded,
-                                 "restart from older .bak degraded")
+                # candidate6 2026-12-26 (attack H5): older .bak
+                # loads as degraded seq anchors, never served.
+                self.assertTrue(mp2._beacons_degraded,
+                                "restart from older .bak not degraded")
                 self.assertIn(ph.peer_id, mp2.beacons)
                 self.assertEqual(mp2._last_good_beacon_payload, bak0,
                                  "loaded raw != older .bak bytes")

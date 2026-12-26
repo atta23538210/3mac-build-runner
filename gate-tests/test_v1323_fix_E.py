@@ -476,7 +476,8 @@ class L12Test(unittest.TestCase):
                 fh.write(b"GARBAGE-NOT-JSON{{{")
             mp2 = MeetingPoint("mp", state_path=sp)
             try:
-                self.assertFalse(mp2._beacons_degraded)
+                # candidate6 2026-12-26 (attack H5): degraded anchors.
+                self.assertTrue(mp2._beacons_degraded)
                 self.assertIn(ph.peer_id, mp2.beacons)
             finally:
                 mp2.stop()

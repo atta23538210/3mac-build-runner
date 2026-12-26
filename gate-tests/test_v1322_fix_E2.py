@@ -397,7 +397,9 @@ class L12Test(unittest.TestCase):
             try:
                 # Pre-fix: empty table, degraded silently.  Now the
                 # backup restores the beacon table, not degraded.
-                self.assertFalse(mp2._beacons_degraded)
+                # candidate6 2026-12-26 (attack H5): .bak fallback
+                # loads as degraded seq anchors, never served.
+                self.assertTrue(mp2._beacons_degraded)
                 self.assertIn(ph.peer_id, mp2.beacons)
                 self.assertEqual(mp2.beacons[ph.peer_id]["seq"],
                                  b1["seq"])

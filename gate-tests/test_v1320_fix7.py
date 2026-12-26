@@ -105,10 +105,13 @@ class Fix8WeakRecipientKeys(unittest.TestCase):
                 encrypt_to(weak.pub_b64, b"order")
             self.assertTrue(_is_small_point(scalar_mult(k)))
             self.assertTrue(_is_small_point(scalar_mult(v13.N - k)))
-        # Boundary: 65537 is outside the bound and stays admissible.
+        # candidate6 2026-12-26 (attack G10): 65537 is outside
+        # the _is_small_point bound but inside the weak-key
+        # BSGS bound (k <= 2**22), so it is now refused too.
         self.assertFalse(_is_small_point(scalar_mult(65537)))
         ok = KeyPair(priv=65537)
-        self.assertIsNotNone(pub_from_b64(ok.pub_b64))
+        with self.assertRaises(ValueError):
+            pub_from_b64(ok.pub_b64)
 
     def test_random_key_still_accepted(self):
         good = KeyPair()

@@ -234,7 +234,8 @@ class VersionTest(unittest.TestCase):
                 fh.write(canonical(bad) + b"\n")
             mp4 = MeetingPoint("mp", state_path=sp)
             try:
-                self.assertFalse(mp4._beacons_degraded)
+                # candidate6 2026-12-26 (attack H5): degraded anchors.
+                self.assertTrue(mp4._beacons_degraded)
                 self.assertIn(ph.peer_id, mp4.beacons)
             finally:
                 mp4.stop()

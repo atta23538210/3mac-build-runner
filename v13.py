@@ -1603,7 +1603,7 @@ def pub_from_b64(s):
           int.from_bytes(raw[33:], "big"))
     if not _on_curve(pt):
         raise ValueError("public key not on curve")
-    if _is_small_point(pt):
+    if _is_weak_point(pt):
         # k*G for tiny k: private key is publicly known, so this
         # "identity" can be forged by anyone.  Reject centrally so
         # beacons/quotes/receipts/accepts/fetch-auth all fail closed,
@@ -2008,6 +2008,58 @@ def _is_small_point(pt):
     return pt is not None and pt[0] in _SMALL_POINT_X
 
 
+# candidate6 (attack G10): the 65536 bound had no real edge --
+# k=65537/100000/1000000 were accepted identities whose private
+# keys enumerate in seconds.  Baby-step giant-step over the
+# existing 65536 baby x-coordinates extends the rejected range
+# to k <= 2**22 (and N-k, same x) for 64 Jacobian additions +
+# one batch inversion (~1ms, cached per point), instead of
+# enumerating 4M points at import.  _is_small_point keeps its
+# exact <=65536 meaning; every protocol gate uses the weak
+# check below.
+_WEAK_POINT_LIMIT = 1 << 22
+_WEAK_STEP = None
+_weak_point_cache = {}
+
+
+def _is_weak_point(pt):
+    global _WEAK_STEP
+    if pt is None:
+        return False
+    cached = _weak_point_cache.get(pt)
+    if cached is not None:
+        return cached
+    if _WEAK_STEP is None:
+        _q = scalar_mult(_SMALL_POINT_LIMIT)
+        _WEAK_STEP = (_q[0], P - _q[1], 1)   # -(65536*G)
+    pts = []
+    cur = (pt[0], pt[1], 1)
+    weak = False
+    for _ in range(_WEAK_POINT_LIMIT // _SMALL_POINT_LIMIT):
+        if cur is None:            # pt == i*65536*G exactly
+            weak = True
+            break
+        pts.append(cur)
+        cur = _jadd(cur, _WEAK_STEP)
+    if not weak and pts:
+        zs = [p[2] for p in pts]
+        pref = [1] * (len(zs) + 1)
+        for i, z in enumerate(zs):
+            pref[i + 1] = pref[i] * z % P
+        inv = pow(pref[-1], -1, P)
+        suf = 1
+        for i in range(len(zs) - 1, -1, -1):
+            zi = pref[i] * suf % P * inv % P
+            suf = suf * zs[i] % P
+            if pts[i][0] * zi % P * zi % P in _SMALL_POINT_X:
+                weak = True
+                break
+    if len(_weak_point_cache) >= 4096:
+        _weak_point_cache.clear()
+    _weak_point_cache[pt] = weak
+    return weak
+
+
 def _blob_aad(context):
     """AAD digest binding a v5 blob to its exact order context
     (customer, restaurant, nonce, revision, order_id): a captured
@@ -2023,7 +2075,7 @@ def encrypt_to(pub_b64, plaintext: bytes, context=None) -> dict:
             or not (1 <= len(plaintext) <= MAX_ORDER):
         raise ValueError("plaintext size")
     pub = pub_from_b64(pub_b64)
-    if _is_small_point(pub):
+    if _is_weak_point(pub):
         raise ValueError("degenerate recipient key")
     eph = None
     for _ in range(16):
@@ -2032,7 +2084,7 @@ def encrypt_to(pub_b64, plaintext: bytes, context=None) -> dict:
         # known (shared = recipient pub); never emit such a blob, and
         # fail closed if no acceptable ephemeral key was generated
         if cand.pub != G and cand.pub != pub \
-                and not _is_small_point(cand.pub):
+                and not _is_weak_point(cand.pub):
             eph = cand
             break
     if eph is None:
@@ -2090,8 +2142,8 @@ def decrypt_with(keypair: KeyPair, blob: dict,
     if blob["v"] == 3 and not allow_legacy:
         raise ValueError("legacy blob: migration window closed")
     eph_pub = pub_from_b64(blob["eph"])
-    if _is_small_point(eph_pub) or eph_pub == keypair.pub \
-            or _is_small_point(keypair.pub):
+    if _is_weak_point(eph_pub) or eph_pub == keypair.pub \
+            or _is_weak_point(keypair.pub):
         raise ValueError("degenerate ephemeral/recipient key")
     ct = _b64d(blob["ct"], max_len=MAX_CT * 2)
     tag = _b64d(blob["tag"], max_len=128)
@@ -2267,8 +2319,13 @@ def _display_text_ok(v):
     (Cc/Cf/Zl/Zp/Cs: ESC/NUL/LF/TAB/DEL, U+0085, U+2028/2029,
     bidi and zero-width format) -- terminal/log injection and
     receipt line-breaking, fail closed."""
+    # candidate6 (attack G2): private-use (Co) and unassigned
+    # (Cn) characters render as blank/tofu depending on font, so
+    # a name/label carrying one can visually equal another name
+    # at another price -- refused like the control classes.
     return _has_visible_text(v) and not any(
-        unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs")
+        unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs",
+                                     "Co", "Cn")
         for ch in v)
 
 
@@ -4169,7 +4226,11 @@ class MeetingPoint:
         self.addr_mode = addr_mode
         self.bind_host = bind_host or "127.0.0.1"
         self._paired_hosts = _normalize_paired_addrs(paired_addrs)
-        self.state_path = state_path
+        # candidate6 (attack H1): pin durable paths absolute at
+        # construction -- a relative path re-resolved against a
+        # later cwd split one identity into two state files.
+        self.state_path = os.path.abspath(state_path) \
+            if state_path else state_path
         self.beacons = {}
         # v13.23-fixC (round-4 M9-new): first-seen (arrival) time
         # per peer_id, recorded by THIS point when the beacon was
@@ -4412,10 +4473,21 @@ class MeetingPoint:
                     kept[pid] = _snapshot(b)
                     if len(kept) >= MAX_MEETING_BEACONS:
                         break
+        # candidate6 (attack H6): first_seen/presence are this
+        # point's own unsigned observations -- trusted ONLY
+        # under a valid state MAC.  A foreign/forged file (MAC
+        # absent or invalid) keeps its signed beacons but its
+        # presence/first_seen reset to load time, so planted
+        # vesting/liveness cannot be imported.
+        self._parse_mac_ok = _mac_ok
+        self._parse_mac_present = isinstance(data, dict) \
+            and isinstance(data.get("mac"), str)
+        self._parse_version_present = isinstance(data, dict) \
+            and "version" in data
         first_seen = {}
         saved = data.get("first_seen") if isinstance(data, dict) \
             else None
-        if isinstance(saved, dict):
+        if _mac_ok and isinstance(saved, dict):
             for pid, ts in saved.items():
                 if pid in kept and _is_int(ts) \
                         and 0 <= ts <= now + CLOCK_SKEW:
@@ -4428,7 +4500,8 @@ class MeetingPoint:
         bucket_now = now // MEETING_PIN_BUCKET
         for pid in kept:
             entry = saved_presence.get(pid) \
-                if isinstance(saved_presence, dict) else None
+                if _mac_ok and isinstance(saved_presence, dict) \
+                else None
             if isinstance(entry, dict) \
                     and isinstance(entry.get("buckets"), list) \
                     and all(_is_int(x) and 0 <= x
@@ -4483,11 +4556,22 @@ class MeetingPoint:
         presence = None
         _loaded_version = 0
         _loaded_raw = None
+        _from_bak = False
+        _mac_bad = False
         if raw is not None:
             try:
                 beacons, first_seen, presence, _loaded_version = \
                     self._parse_beacon_state(raw)
                 _loaded_raw = raw
+                # candidate6 (attack H6): a primary whose MAC
+                # is present but invalid is foreign/forged --
+                # degraded, like a corrupt file.
+                # A version-less legacy file's MAC cannot
+                # verify by construction; it keeps the legacy
+                # load path (presence still reset above).
+                _mac_bad = self._parse_mac_present \
+                    and not self._parse_mac_ok \
+                    and self._parse_version_present
             except _EXPECTED_ERRORS:
                 beacons = None
         if beacons is None:
@@ -4497,6 +4581,7 @@ class MeetingPoint:
                 beacons, first_seen, presence, _loaded_version = \
                     self._parse_beacon_state(raw_bak)
                 _loaded_raw = raw_bak
+                _from_bak = True
             except _EXPECTED_ERRORS:
                 beacons = None
         if beacons is None:
@@ -4519,6 +4604,16 @@ class MeetingPoint:
         self._beacon_presence = presence or {}
         self._beacon_state_version = _loaded_version
         self._last_written_beacon_version = _loaded_version
+        # candidate6 (attacks H5/H6): a .bak fallback is an
+        # OLDER table than the last acked announce (seq
+        # rollback if served), and an invalid-MAC primary is
+        # foreign.  Both load as seq anchors only, in degraded
+        # mode: lookup serves nothing issued before this
+        # restart, and only a fresh re-announce (issued after
+        # it, seq above the anchor) recovers service.
+        if _from_bak or _mac_bad:
+            self._beacons_degraded = True
+            self._beacons_loaded_at = now_s()
 
     def _beacon_state_payload(self, beacons=None, first_seen=None,
                               presence=None):
@@ -5565,7 +5660,16 @@ class MeetingPoint:
                         and self._beacons_loaded_at is not None \
                         and (not _is_int(b.get("issued"))
                              or b["issued"] <= self._beacons_loaded_at):
-                    return {"error": "stale beacon"}
+                    # candidate6 (H5): a re-announce whose seq
+                    # beats the loaded anchor is provably newer
+                    # than the rollback table, not a replay --
+                    # it recovers service immediately.
+                    _anchor = self.beacons.get(b.get("peer_id"))
+                    if not (isinstance(_anchor, dict)
+                            and _is_int(b.get("seq"))
+                            and _is_int(_anchor.get("seq"))
+                            and b["seq"] > _anchor["seq"]):
+                        return {"error": "stale beacon"}
                 self.beacons = {k: v for k, v in self.beacons.items()
                                 if isinstance(v, dict)
                                 and _is_int(v.get("expiry"))
@@ -5951,7 +6055,15 @@ class MeetingPoint:
                          if isinstance(b, dict)
                          and b.get("region") == msg["region"]
                          and _is_int(b.get("expiry"))
-                         and b["expiry"] >= now_s()]
+                         and b["expiry"] >= now_s()
+                         # candidate6 (H5/H6): degraded anchors
+                         # are never served (see _load_beacons)
+                         and not (self._beacons_degraded
+                                  and self._beacons_loaded_at
+                                  is not None
+                                  and (not _is_int(b.get("issued"))
+                                       or b["issued"]
+                                       <= self._beacons_loaded_at))]
                 if len(found) > MAX_BEACONS:
                     # v13.29-fix-B (round-10, attack-9 angle 2):
                     # the window is NO LONGER a shared deterministic
@@ -6278,8 +6390,12 @@ class Phone:
         self.orders_received = []
         self._orders_customer = []  # parallel to orders_received
         self.known = {}
-        self.outbox_path = outbox_path
-        self.state_path = state_path
+        # candidate6 (attack H1): pin durable paths absolute at
+        # construction (see MeetingPoint).
+        self.outbox_path = os.path.abspath(outbox_path) \
+            if outbox_path else outbox_path
+        self.state_path = os.path.abspath(state_path) \
+            if state_path else state_path
         self._beacon_seq = 0
         # v13.23-fixC (round-4 M8(a)) + v13.25-fix (round-5 L8):
         # rotation cursor for the unknown-peer window in discover
@@ -6684,7 +6800,10 @@ class Phone:
                                          # persisted quarantined
                                          # seen sets.
                                          "seen_fetch_quarantine",
-                                         "seen_proof_quarantine"} \
+                                         "seen_proof_quarantine",
+                                         "role"} \
+                    or ("role" in data
+                        and data["role"] != self.role) \
                     or not isinstance(data.get("executed", {}), dict) \
                     or not isinstance(
                         data.get("consumed_quotes", {}), dict) \
@@ -7854,6 +7973,15 @@ class Phone:
             if _is_int(commit.get("ts")) \
                     and now_s() - commit["ts"] > COMMIT_MAX_SKEW:
                 return False
+            # candidate6 (attack round2 G10): a commit minted
+            # under a forward-skewed clock (ts far ahead of the
+            # corrected clock) can never pass the restaurant's
+            # future-skew gate; it is not deliverable, so the
+            # confirm heal drops it and re-mints at real time
+            # instead of returning it forever.
+            if _is_int(commit.get("ts")) \
+                    and commit["ts"] > now_s() + COMMIT_FUTURE_SKEW:
+                return False
             receipts = record.get("receipts")
             if isinstance(receipts, list):
                 for r in receipts:
@@ -8312,6 +8440,11 @@ class Phone:
         no longer matches (which would brick the state on the
         next load)."""
         body = {"state_version": STATE_VERSION,
+                # candidate6 (attack H2): the MACed body binds
+                # the role, so same-key state cannot transplant
+                # customer<->restaurant carrying the other
+                # role's executed/confirmed evidence.
+                "role": self.role,
                 "accepted": self.accepted,
                 # v13.26-fixC (round-6 D4): the state file
                 # carries only the bounded summary of the
@@ -13126,6 +13259,21 @@ class Phone:
         if commit["expiry"] < now_s():
             return {"state": "CONFIRMED_LOCAL", "reason": "commit expired",
                     "attempts": 0}
+        # candidate6 (attack round2 G10): a commit minted under
+        # a forward-skewed clock is refused by the restaurant's
+        # future-skew gate forever after the clock is corrected.
+        # The customer re-mints the SAME commit (nonce/hash/
+        # revision/receipts unchanged -- restaurant dedupe is
+        # by nonce) at real time; only our own record re-mints.
+        if commit["ts"] > now_s() + COMMIT_FUTURE_SKEW \
+                and commit.get("customer_pub") == self.key.pub_b64:
+            _now = now_s()
+            _body = {k: v for k, v in commit.items()
+                     if k != "sig"}
+            _body["ts"] = _now
+            _body["expiry"] = _now + COMMIT_MAX_AGE
+            commit = {**_body, "sig": sign_body(self.key, _body)}
+            record = {**record, "commit": commit}
         last = None
         for attempt in range(retries):
             # v13.27-fix (D, R7-L1): a reply-less attempt (transport
@@ -14910,6 +15058,48 @@ def restore_backup(src_dir, state_path, outbox_path, key,
                 canonical(merged_consumed))
     return manifest
 
+# candidate6 (attack G1): cross-script confusables folded in the
+# item-name comparison key only (the displayed name is kept):
+# Persian/Urdu keyboard spellings of Arabic letters, and the
+# Cyrillic/Greek lookalikes of Latin letters.  One visible name,
+# one price, whichever script produced it.
+_NAME_CONFUSABLES = {
+    "\u06a9": "\u0643", "\u06cc": "\u064a", "\u06be": "\u0647",
+    "\u06c3": "\u0629", "\u06c1": "\u0647", "\u0679": "\u0637",
+    "\u0688": "\u062f", "\u0691": "\u0631", "\u06ba": "\u0646",
+    "\u06d2": "\u064a", "\u06d3": "\u064a", "\u067e": "\u0628",
+    "\u0686": "\u062c", "\u0698": "\u0632", "\u06af": "\u0643",
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u0410": "A",
+    "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M",
+    "\u041d": "H", "\u041e": "O", "\u0420": "P", "\u0421": "C",
+    "\u0422": "T", "\u0425": "X",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03bd": "v", "\u03ba": "k", "\u03b9": "i", "\u03c7": "x",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
+    "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
+    "\u0396": "Z",
+}
+
+
+def _item_name_key(name):
+    """Comparison key for duplicate-item money ambiguity:
+    NFKD, confusables folded (G1), combining marks / skin-tone
+    modifiers / variation selectors dropped (G2: a stacked-
+    combining or skin-tone suffix cannot mint a second price
+    for one visible name), and every internal whitespace run
+    collapsed to one space (G3)."""
+    key = unicodedata.normalize("NFKD", name)
+    key = "".join(_NAME_CONFUSABLES.get(ch, ch) for ch in key)
+    key = "".join(
+        ch for ch in key
+        if ch not in "\u034f\ufe0e\ufe0f"
+        and unicodedata.category(ch) not in ("Cf", "Mn", "Me", "Sk"))
+    return " ".join(key.split())
+
+
 def _items_subtotal(items):
     """Exact item schema -> subtotal piasters, or None. Integer
     piasters only (bool/float/str rejected), bounded qty/price,
@@ -14938,12 +15128,7 @@ def _items_subtotal(items):
         # space) -- one visible name, one price, every spelling.
         if not _display_text_ok(item["name"]):
             return None
-        _name_key = unicodedata.normalize(
-            "NFKC", item["name"]).strip()
-        _name_key = "".join(
-            ch for ch in _name_key
-            if ch not in "\u034f\ufe0e\ufe0f"
-            and unicodedata.category(ch) != "Cf").strip()
+        _name_key = _item_name_key(item["name"])
         if prices.setdefault(_name_key,
                              item["price_piasters"]) \
                 != item["price_piasters"]:
@@ -15136,7 +15321,18 @@ def _valid_record(record, allow_blob_mismatch=False,
                   addr_mode="simulation", allow_legacy=False,
                   paired_hosts=()):
     try:
+        # candidate6 (attack G5): exact record field set -- an
+        # unsigned extra field must not travel with the record
+        # to any later consumer (commit/receipt/item were
+        # already exact; the record top level was not).
         if not isinstance(record, dict) \
+                or set(record) not in (
+                    {"state", "commit", "blob", "receipts",
+                     "peer_addrs", "restaurant_addr",
+                     "restaurant_pub"},
+                    {"state", "commit", "blob", "receipts",
+                     "peer_addrs", "restaurant_addr",
+                     "restaurant_pub", "peer_beacons"}) \
                 or record.get("state") != "CONFIRMED_LOCAL":
             return False
         commit = record["commit"]
@@ -15204,14 +15400,33 @@ def _valid_record(record, allow_blob_mismatch=False,
         if key_id_of(record["restaurant_pub"]) != commit["restaurant_key_id"]:
             return False
         addrs = record["peer_addrs"]
-        return (isinstance(addrs, list) and 1 <= len(addrs) <= len(receipts)
+        if not (isinstance(addrs, list)
+                and 1 <= len(addrs) <= len(receipts)
                 and all(_valid_addr(a, min_port=1024,
                                     addr_mode=addr_mode,
                                     paired_hosts=paired_hosts)
                         for a in addrs)
-                and _valid_addr(record["restaurant_addr"], min_port=1024,
-                                addr_mode=addr_mode,
-                                paired_hosts=paired_hosts))
+                and _valid_addr(record["restaurant_addr"],
+                                min_port=1024, addr_mode=addr_mode,
+                                paired_hosts=paired_hosts)):
+            return False
+        # candidate6 (attack G5): every peer_addr must be bound
+        # to a receipt peer -- either the signed receipt's own
+        # addr, or the addr of that peer's signed beacon carried
+        # in peer_beacons (the refresh_record path after a peer
+        # restart).  An unbound addr is a redirect, not a route.
+        _bound = {tuple(r["addr"]) for r in receipts}
+        _beacons = record.get("peer_beacons")
+        if _beacons is not None:
+            if not isinstance(_beacons, list) \
+                    or len(_beacons) > len(receipts):
+                return False
+            for _b in _beacons:
+                if not beacon_ok(_b, addr_mode, paired_hosts) \
+                        or _b["peer_id"] not in peers:
+                    return False
+                _bound.add(tuple(_b["addr"]))
+        return all(tuple(a) in _bound for a in addrs)
     except _EXPECTED_ERRORS:
         return False
 

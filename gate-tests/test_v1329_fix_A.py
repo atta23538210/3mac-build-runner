@@ -144,7 +144,8 @@ class FixA12Test(unittest.TestCase):
         mp.stop()
         mp2 = MeetingPoint("mp29a12bak2", state_path=state)
         try:
-            self.assertFalse(mp2._beacons_degraded)
+            # candidate6 2026-12-26 (attack H5): degraded anchors.
+            self.assertTrue(mp2._beacons_degraded)
             self.assertIn(ka.key_id, mp2.beacons)
             self.assertNotIn(kb.key_id, mp2.beacons)
         finally:
