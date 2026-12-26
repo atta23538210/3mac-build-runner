@@ -12652,6 +12652,25 @@ class Phone:
                             else {"v", "eph", "ct", "tag", "aad"})
             if set(_blob) - _blob_fields:
                 return {"error": "bad commit msg"}
+        # hardening-ae03 (attack AE03, high): same boundary rule
+        # for beacons[] -- any entry carrying a key beyond the
+        # exact beacon field set (_beacon_shape_ok's set) refuses
+        # the whole commit. Before this, beacons were never
+        # shape-checked at the commit boundary: they only feed
+        # the tier-3 attestation fallback, so a post-signing
+        # extra field in every entry was silently ignored while
+        # the strong storage proof delivered the order (accept).
+        # Absent beacons, and entries with no extra key (even if
+        # otherwise unusable), keep the old fallback behaviour.
+        _beacons = msg.get("beacons")
+        if isinstance(_beacons, list):
+            _beacon_fields = {"type", "proto", "peer_id", "label",
+                              "role", "region", "addr", "pub",
+                              "issued", "expiry", "seq", "sig"}
+            if any(isinstance(_b, dict)
+                   and set(_b) - _beacon_fields
+                   for _b in _beacons):
+                return {"error": "bad commit msg"}
         commit = msg["commit"]
         if not isinstance(commit, dict) or set(commit) not in (
                 {"type", "order_id", "hash", "nonce", "revision",
