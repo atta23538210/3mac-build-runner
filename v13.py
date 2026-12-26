@@ -2226,6 +2226,13 @@ def _canonical_check(obj, depth=0, budget=None):
     budget[0] -= 1
     if budget[0] < 0 or depth > 64:
         raise ValueError("canonical: too deep/large")
+    # candidate9 (attack L09): byte budget beside the node
+    # budget -- shared references revisit one long string per
+    # node, so node count alone let 201 nodes emit ~10MB.
+    if len(budget) > 1:
+        budget[1] -= 24
+        if budget[1] < 0:
+            raise ValueError("canonical: output too large")
     # Returns True iff any dict key needs UTF-16 ordering
     # (candidate8 K10); every node is still visited.
     if obj is None or type(obj) is bool:
@@ -2235,9 +2242,16 @@ def _canonical_check(obj, depth=0, budget=None):
             raise ValueError("canonical: int out of range")
         return False
     if type(obj) is str:
-        str.encode(obj, "utf-8")         # raises on lone surrogates
+        _enc_len = len(str.encode(obj, "utf-8"))
         if len(obj) > MAX_MSG:
             raise ValueError("canonical: string too large")
+        if len(budget) > 1:
+            # escaped form is at most ~6x for control chars;
+            # count the raw bytes (the amplification vector)
+            # plus quotes -- fail closed before encoding.
+            budget[1] -= _enc_len + 2
+            if budget[1] < 0:
+                raise ValueError("canonical: output too large")
         return False
     if type(obj) is list:
         needs = False
@@ -2264,7 +2278,10 @@ def canonical(obj, budget_nodes=100000) -> bytes:
     # brick at ~2500 orders far below its count/byte caps.
     if type(budget_nodes) is not int or not (1 <= budget_nodes <= 10000000):
         raise ValueError("canonical: bad budget")
-    _needs_utf16 = _canonical_check(obj, budget=[budget_nodes])
+    _byte_cap = 2 * MAX_MSG if budget_nodes <= 100000 \
+        else MAX_STATE_BYTES
+    _needs_utf16 = _canonical_check(
+        obj, budget=[budget_nodes, _byte_cap])
     if not _needs_utf16:
         return json.dumps(obj, sort_keys=True,
                           separators=(",", ":"),
@@ -2375,7 +2392,8 @@ def _display_text_ok(v):
         # (CGJ, Arabic signs, Khmer inherent, Mongolian FVS,
         # variation selectors) render nothing yet mint a
         # distinct region/label/address/crid identity.
-        if ch in _BLANK_FILLERS or unicodedata.category(ch) in (
+        if ch in _BLANK_FILLERS or ch in "\ufffc\ufffd" \
+                or unicodedata.category(ch) in (
                 "Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn") \
                 or "\u034f" == ch or "\u0610" <= ch <= "\u061a" \
                 or "\u17b4" <= ch <= "\u17b5" \
@@ -2400,14 +2418,25 @@ def _display_text_ok(v):
     return True
 
 
+def _canonical_ws_ok(v):
+    """candidate9 (attack L06): one canonical whitespace
+    spelling -- single ASCII spaces, no edge space, no Zs
+    variants (NBSP/figure/narrow/ideographic)."""
+    return type(v) is str and v == " ".join(v.split())
+
+
 def _region_ok(v):
     """candidate8 (attack K07): one canonical region spelling.
     Edge/double/NBSP whitespace and Latin uppercase split
     discovery into distinct keys for one region, so only the
     canonical form (single ASCII spaces, no edge space,
-    casefold-stable) is accepted."""
+    casefold-stable) is accepted.
+    candidate9 (attack L04): Arabic tashkeel (Mn marks) split
+    discovery the same way -- refused in region."""
     return _is_str(v, 1, 64) and _display_text_ok(v) \
-        and v == " ".join(v.split()) and v == v.casefold()
+        and _canonical_ws_ok(v) and v == v.casefold() \
+        and not any(unicodedata.category(ch)[0] == "M"
+                    for ch in v)
 
 
 def _is_hex(v, n):
@@ -2684,6 +2713,16 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
         # candidate8 (attack K11): Python is_global marks
         # site-local fec0::/10, documentation 3fff::/20 and
         # ORCHIDv2 2001:20::/28 global; none is routable.
+        # candidate9 (attack L12): IPv4 special-purpose anycast
+        # ranges Python marks global (6to4 relay, PCP/TURN,
+        # AS112, AMT) are not peer destinations.
+        if target.version == 4 and any(
+                target in ipaddress.ip_network(_net) for _net in (
+                    "192.88.99.0/24", "192.0.0.9/32",
+                    "192.0.0.10/32", "192.31.196.0/24",
+                    "192.52.193.0/24", "192.12.109.0/24",
+                    "192.175.48.0/24")):
+            return False
         if target.version == 6 and any(
                 target in ipaddress.ip_network(_net) for _net in (
                     "fec0::/10", "3fff::/20", "2001:20::/28",
@@ -4277,6 +4316,7 @@ def _beacon_shape_ok(b, addr_mode="simulation", paired_hosts=()):
             return False
         if not _is_str(b["label"], 1, 64) \
                 or not _display_text_ok(b["label"]) \
+                or not _canonical_ws_ok(b["label"]) \
                 or not _region_ok(b["region"]):
             return False
         if not _valid_addr(b["addr"], min_port=1024,
@@ -4572,6 +4612,7 @@ class MeetingPoint:
         self._beacon_state_version = 0
         self._last_written_beacon_version = 0
         self._beacon_state_mac_key = None
+        self._beacon_key_broken = False
         if state_path:
             _ensure_private_parent(state_path)
             # fix-prep angle 20: per-point private MAC key for
@@ -4591,8 +4632,18 @@ class MeetingPoint:
                 finally:
                     os.close(_kfd)
             except _EXPECTED_ERRORS:
+                # candidate9 (attack L1): a .key that cannot be
+                # opened as a private regular file (planted
+                # directory/FIFO/symlink) must not silently
+                # disable the state MAC -- degraded, and saves
+                # refuse (see _save_beacons).
                 self._beacon_state_mac_key = None
+                self._beacon_key_broken = True
             self._load_beacons()
+            if self._beacon_key_broken:
+                self._beacons_degraded = True
+                self._beacons_loaded_at = now_s()
+                self._degraded_anchor_ids = set(self.beacons)
         self.server = _Server(self._handle, bind_host=self.bind_host)
         # v13.29-fix-D (round-9 I, angle 13): a wildcard bind
         # advertises the derived concrete host (see
@@ -4681,7 +4732,8 @@ class MeetingPoint:
                 and isinstance(data.get("mac"), str):
             _body = {k: v for k, v in data.items() if k != "mac"}
             _expect = hmac.new(
-                self._beacon_state_mac_key, canonical(_body),
+                self._beacon_state_mac_key, canonical(
+                    _body, budget_nodes=STATE_CANONICAL_BUDGET),
                 hashlib.sha256).hexdigest()
             _mac_ok = hmac.compare_digest(_expect, data["mac"])
         _deadline = time.monotonic() + 2.0
@@ -4877,9 +4929,11 @@ class MeetingPoint:
                         and hmac.compare_digest(
                             hmac.new(
                                 self._beacon_state_mac_key,
-                                canonical({k: v for k, v
-                                           in _bak_data.items()
-                                           if k != "mac"}),
+                                canonical(
+                                    {k: v for k, v
+                                     in _bak_data.items()
+                                     if k != "mac"},
+                                    budget_nodes=STATE_CANONICAL_BUDGET),
                                 hashlib.sha256).hexdigest(),
                             _bak_data["mac"])
                     if _bak_mac_ok and _is_int(_bak_ver) \
@@ -4982,9 +5036,11 @@ class MeetingPoint:
                 and isinstance(entry, dict)}}
         if self._beacon_state_mac_key:
             _body["mac"] = hmac.new(
-                self._beacon_state_mac_key, canonical(_body),
+                self._beacon_state_mac_key, canonical(
+                    _body, budget_nodes=STATE_CANONICAL_BUDGET),
                 hashlib.sha256).hexdigest()
-        return canonical(_body) + b"\n"
+        return canonical(
+            _body, budget_nodes=STATE_CANONICAL_BUDGET) + b"\n"
 
     def _save_beacons(self, payload=None):
         """Best-effort atomic persist of the beacon table
@@ -5066,6 +5122,10 @@ class MeetingPoint:
         # fails returns False now.
         if not self.state_path:
             return True
+        # candidate9 (attack L1): never persist a payload
+        # without its MAC when persistence is configured.
+        if not self._beacon_state_mac_key:
+            return False
         if payload is None:
             with self._lock:
                 payload = self._beacon_state_payload()
@@ -5078,6 +5138,30 @@ class MeetingPoint:
             # fix-prep-15: serialize check-merge-write across
             # instances/processes sharing state_path (flock),
             # not only threads of this instance.
+            # candidate9 (attack L4): if the state directory
+            # was deleted live, recreate it and the .key file
+            # (same in-memory key) before acking -- an acked
+            # announce must survive restart, not just memory.
+            # A .key present with different bytes (or not a
+            # regular file) refuses the save fail-closed.
+            _ensure_private_parent(self.state_path)
+            _key_path = self.state_path + ".key"
+            if os.path.lexists(_key_path):
+                _kfd = _open_existing_private(_key_path, os.O_RDONLY)
+                try:
+                    _kdisk = os.read(_kfd, 64)
+                finally:
+                    os.close(_kfd)
+                if _kdisk[:32] != self._beacon_state_mac_key:
+                    return False
+            else:
+                _kfd = _open_private(_key_path, os.O_WRONLY)
+                try:
+                    os.write(_kfd, self._beacon_state_mac_key)
+                    os.fsync(_kfd)
+                finally:
+                    os.close(_kfd)
+                _fsync_dir(_key_path)
             with self._save_lock, _file_lock(
                     self.state_path + ".beacon.lock", os.O_RDWR):
                 # Stale snapshot: an older version must never
@@ -14446,6 +14530,63 @@ class Phone:
             if self.outbox_path and os.path.lexists(self.outbox_path):
                 stack.enter_context(_file_lock(
                     self.outbox_path, os.O_RDWR, create=False))
+            # candidate9 (attacks L5/L6): refuse an inconsistent
+            # set instead of blessing it -- executed sidecar or
+            # outbox deleted live while state anchors them.
+            if self.state_path and os.path.lexists(self.state_path):
+                _estate = _strict_json(_read_bounded(
+                    self.state_path, MAX_STATE_BYTES))
+                if isinstance(_estate, dict):
+                    _exec = _estate.get("executed")
+                    if isinstance(_exec, dict) \
+                            and _exec.get("v") == 2:
+                        _side = _executed_sidecar_path(
+                            self.state_path)
+                        _need_side = (
+                            _is_int(_exec.get("count"))
+                            and _exec["count"] > len(
+                                _exec.get("tail") or {})) \
+                            or (_is_int(_exec.get("sidecar_records"))
+                                and _exec["sidecar_records"] > 0)
+                        if _need_side and not os.path.lexists(_side):
+                            raise ValueError(
+                                "incomplete set: executed sidecar "
+                                "anchored but missing: refusing "
+                                "export")
+                        if os.path.lexists(_side) and _is_int(
+                                _exec.get("sidecar_records")) \
+                                and _exec["sidecar_records"] > 0 \
+                                and isinstance(
+                                    _exec.get("sidecar_sha"), str):
+                            _sraw = _read_bounded(
+                                _side, MAX_EXECUTED_SIDECAR_BYTES)
+                            _anch = _exec["sidecar_records"] \
+                                * EXECUTED_SIDECAR_RECORD
+                            if len(_sraw) < _anch or sha256_hex(
+                                    _sraw[:_anch]) != \
+                                    _exec["sidecar_sha"]:
+                                raise ValueError(
+                                    "inconsistent set: executed "
+                                    "sidecar does not match state "
+                                    "anchor: refusing export")
+                    if self.outbox_path and not os.path.lexists(
+                            self.outbox_path):
+                        _conf = _estate.get("confirmed")
+                        if isinstance(_conf, dict) and _conf:
+                            raise ValueError(
+                                "incomplete set: outbox anchored "
+                                "by confirmed markers but missing: "
+                                "refusing export")
+                        _lock_p = self.state_path + ".lock"
+                        if os.path.lexists(_lock_p):
+                            _tomb = _parse_tombstone_raw(
+                                _read_bounded(_lock_p, 4096),
+                                self.key)
+                            if _tomb and len(_tomb) > 4 and _tomb[4]:
+                                raise ValueError(
+                                    "incomplete set: outbox "
+                                    "anchored but missing: "
+                                    "refusing export")
             generation = 0
             for name, path, cap in plan:
                 if not os.path.lexists(path):
@@ -14480,7 +14621,8 @@ class Phone:
             if self._device_id is not None:
                 manifest["device_id"] = self._device_id
             manifest["consumed_quotes_fp"] = sha256_hex(
-                canonical(self._consumed_quotes))
+                canonical(self._consumed_quotes,
+                          budget_nodes=STATE_CANONICAL_BUDGET))
             manifest["mac"] = hmac.new(
                 _subkey(self.key.priv, "backup-manifest-v1"),
                 b"3mac-backup-manifest-v1|" + canonical(manifest),
@@ -15130,6 +15272,29 @@ def restore_backup(src_dir, state_path, outbox_path, key,
                                  "mismatch")
         if payloads.get("state.lock") is None:
             raise ValueError("incomplete backup: state w/o tombstone")
+        # candidate9 (attacks L5/L6): a bundle whose state
+        # anchors an executed sidecar / confirmed outbox it
+        # does not carry restores a corrupt phone -- refuse
+        # before any target is touched.  Legacy flat-dict
+        # executed (pre-sidecar bundles) is exempt.
+        _bexec = parsed.get("executed")
+        if isinstance(_bexec, dict) and _bexec.get("v") == 2 \
+                and payloads.get("state.executed") is None \
+                and ((_is_int(_bexec.get("count"))
+                      and _bexec["count"] > len(
+                          _bexec.get("tail") or {}))
+                     or (_is_int(_bexec.get("sidecar_records"))
+                         and _bexec["sidecar_records"] > 0)):
+            raise ValueError(
+                "incomplete backup: executed sidecar anchored "
+                "but missing")
+        _bconf = parsed.get("confirmed")
+        if isinstance(_bconf, dict) and _bconf \
+                and "outbox" in targets \
+                and payloads.get("outbox") is None:
+            raise ValueError(
+                "incomplete backup: outbox anchored by "
+                "confirmed markers but missing")
     elif manifest["generation"] != 0:
         raise ValueError("backup generation without state")
     if payloads.get("state.lock") is not None:
@@ -15651,7 +15816,28 @@ def _item_name_key(name):
     combining or skin-tone suffix cannot mint a second price
     for one visible name), and every internal whitespace run
     collapsed to one space (G3)."""
+    # candidate9 (attack L08): roman numerals fold to their
+    # value (NFKD turns Ⅷ into VIII, not 8) and ß to ss.
+    _roman = {"\u2160": "1", "\u2161": "2", "\u2162": "3",
+              "\u2163": "4", "\u2164": "5", "\u2165": "6",
+              "\u2166": "7", "\u2167": "8", "\u2168": "9",
+              "\u2169": "10", "\u216a": "11", "\u216b": "12",
+              "\u2170": "1", "\u2171": "2", "\u2172": "3",
+              "\u2173": "4", "\u2174": "5", "\u2175": "6",
+              "\u2176": "7", "\u2177": "8", "\u2178": "9",
+              "\u2179": "10", "\u217a": "11", "\u217b": "12",
+              "\u2180": "1000", "\u2181": "5000",
+              "\u2182": "10000", "\u2183": "100",
+              "\u2184": "100", "\u2185": "6", "\u2186": "50",
+              "\u2187": "50", "\u2188": "100000"}
+    name = "".join(_roman.get(ch, ch) for ch in name)
+    name = name.replace("\u00df", "ss").replace("\u1e9e", "SS")
     key = unicodedata.normalize("NFKD", name)
+    # candidate9 (attack L01): thousand separators between
+    # digit groups are not a second size/price (1,000مل /
+    # 1.000مل / ١٬٠٠٠مل == 1000مل).
+    key = re.sub(r"(\d)[,.\u066c](\d{3})(?!\d)", r"\1\2", key)
+    key = re.sub(r"(\d)[,.\u066c](\d{3})(?!\d)", r"\1\2", key)
     key = "".join(_NAME_CONFUSABLES.get(ch, ch) for ch in key)
     # candidate7 (attacks A01/A03/A04): blank fillers dropped,
     # Arabic orthographic variants folded (ة/ه, ى/ي, tatweel,
@@ -15672,15 +15858,28 @@ def _item_name_key(name):
         # separators in the key -- "كيك."/"«كيك»" and
         # chicken-burger/chicken_burger/chicken burger are
         # one reading at one price.
-        if unicodedata.category(ch)[0] in "PS":
+        # candidate9 (attack L07): + and # stay distinguishing
+        # (بيبسي+/بيبسي#, c++/c# are distinct items).
+        if ch in "+#":
+            pass
+        elif unicodedata.category(ch)[0] in "PS":
             ch = " "
         out.append(ch)
     words = "".join(out).split()
     # candidate8 (attack K06): definite article ال and
     # digit-unit spacing do not mint a second price
     # (الكيك/كيك, 500 g/500g, 500 مل/500مل).
-    words = [w[2:] if len(w) >= 5 and w.startswith("\u0627\u0644")
-             else w for w in words]
+    # candidate9 (attack L02): a standalone ال word (ال كيك /
+    # ال-كيك) folds like the attached article.
+    words = [w for w in words if w != "\u0627\u0644"] or words
+    # candidate9 (attack L07): ال that is part of the word
+    # itself (الماس/الوان) is not the article -- keep those
+    # distinct from ماس/وان.
+    _al_keep = {"\u0627\u0644\u0645\u0627\u0633",
+                "\u0627\u0644\u0648\u0627\u0646"}
+    words = [w[2:] if len(w) >= 5
+             and w.startswith("\u0627\u0644")
+             and w not in _al_keep else w for w in words]
     key = " ".join(words)
     key = re.sub(r"(\d) (?=[^\d\s])", r"\1", key)
     return key
@@ -15768,7 +15967,8 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                 or ("address" in quote and (
                     not _is_str(quote["address"], 1, 512)
                     or (not allow_legacy and (
-                        not _display_text_ok(quote["address"])))
+                        not _display_text_ok(quote["address"])
+                        or not _canonical_ws_ok(quote["address"])))
                     or order.get("address") != quote["address"])):
             return False
         pub_from_b64(quote["restaurant_pub"])
@@ -15887,7 +16087,8 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
                 not _is_str(order["address"],
                             0 if allow_legacy else 1, 512)
                 or (not allow_legacy and (
-                    not _display_text_ok(order["address"])))):
+                    not _display_text_ok(order["address"])
+                    or not _canonical_ws_ok(order["address"])))):
             return False
         # candidate8 (attack K08): crid is an idempotency key;
         # trailing space / uppercase / en-dash spellings must
@@ -15899,8 +16100,13 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
                 not _is_str(order["client_request_id"], 1, 64)
                 or (not allow_legacy and (
                     not _display_text_ok(order["client_request_id"])
-                    or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*",
-                                    order["client_request_id"])
+                    # candidate9 (attack L03): single internal
+                    # separators only, alnum at both ends --
+                    # trailing/double punctuation minted new
+                    # idempotency keys for one request.
+                    or re.fullmatch(
+                        r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*",
+                        order["client_request_id"])
                     is None))):
             return False
         if "customer_pub" in order:
