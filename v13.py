@@ -9098,6 +9098,10 @@ class Phone:
                 if not _valid_order(
                         order, restaurant_pub=self.key.pub_b64,
                         require_quote=self.require_quote,
+                        # AE20: state load only -- an order accepted
+                        # while its quote was live must still load
+                        # after expiry; every other path is live.
+                        live_quote=False,
                         allow_legacy=self.legacy_migration) \
                         or order.get("restaurant") != self.peer_id:
                     raise ValueError("corrupt received order")
@@ -17223,6 +17227,7 @@ def _read_target_state_for_restore(state_path, key, allow_legacy=False):
     for order in orders:
         if not isinstance(order, dict) \
                 or not _valid_order(order, restaurant_pub=key.pub_b64,
+                                    live_quote=False,
                                     allow_legacy=allow_legacy) \
                 or order.get("restaurant") != key.key_id:
             raise ValueError(
@@ -17807,6 +17812,7 @@ def restore_backup(src_dir, state_path, outbox_path, key,
                     if not isinstance(bord, dict) \
                             or not _valid_order(
                                 bord, restaurant_pub=key.pub_b64,
+                                live_quote=False,
                                 allow_legacy=allow_legacy) \
                             or bord.get("restaurant") != key.key_id:
                         raise ValueError(
@@ -19976,7 +19982,7 @@ _QUOTE_ID_LOCK = threading.Lock()
 
 
 def _valid_quote(quote, order, subtotal, restaurant_pub=None,
-                 customer_pub=None, live=False, allow_legacy=False,
+                 customer_pub=None, live=True, allow_legacy=False,
                  live_at=None):
     """Restaurant-signed quote validation, fail closed on ANY
     deviation: exact schema, exact items, bound restaurant +
@@ -20208,7 +20214,7 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
 
 
 def _valid_order(order, restaurant_pub=None, customer_pub=None,
-                 require_quote=False, live_quote=False,
+                 require_quote=False, live_quote=True,
                  allow_legacy=False, quote_live_at=None):
     """Strict money schema, fail closed:
     - exact top-level keys (unknown fee/discount/quote-shaped
