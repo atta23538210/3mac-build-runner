@@ -15173,15 +15173,6 @@ class Phone:
                     store_errors.append("prepare deadline exceeded")
                     break
                 batch = self._select_peers(candidates, need)
-                # One address per peer per batch (primaries precede
-                # alternates in candidates): racing two addresses
-                # of one peer at once would waste a race slot on a
-                # receipt that dedupes to one anyway; the other
-                # address remains for the next batch if this fails.
-                in_batch = set()
-                batch = [b for b in batch
-                         if b["peer_id"] not in in_batch
-                         and not in_batch.add(b["peer_id"])]
                 # candidate21-fix-r3 (AA16): when the whole
                 # candidate pool barely covers `need` (e.g. 3
                 # peers, need 2), racing every peer at once
@@ -15189,13 +15180,47 @@ class Phone:
                 # proof round whose receipt will be discarded
                 # -- under a 12-customer burst that surplus
                 # third round is what pushed honest ops past
-                # their windows.  Race only as many as still
-                # needed; the remaining peer is the next
-                # batch's hedge if one of these fails.  A
-                # larger pool keeps the wide race (slow/dead
+                # their windows.  Race only as many distinct
+                # peers as still needed; the remaining peer is
+                # the next batch's hedge if one of these fails.
+                # A larger pool keeps the wide race (slow/dead
                 # peers are outrun, never waited on).
                 if len(peers) + len(peer_alternates) <= need + 1:
-                    batch = batch[:max(1, need - len(receipts))]
+                    _keep = []
+                    for b in batch:
+                        if b["peer_id"] not in _keep:
+                            _keep.append(b["peer_id"])
+                    _keep = set(_keep[:max(1, need - len(receipts))])
+                    batch = [b for b in batch
+                             if b["peer_id"] in _keep]
+                # hardening-ab14 (attack round3 AB14): alternate
+                # addresses of a selected peer race IN the same
+                # batch, not one batch each.  They are verified
+                # beacons for the same peer_id/pub, so no new
+                # identity receives the blob and receipts still
+                # dedupe to one; serializing them multiplied a
+                # blackhole identity's cost by its address count
+                # (primary 5s + retry 3s, then each alternate in
+                # a later batch) until the 16s race deadline cut
+                # a prepare that one concurrent round decides in
+                # ~8.5s.  _select_peers host-diversity can also
+                # leave alternates out of the batch entirely
+                # (same host group as the primary), so add the
+                # selected identities' remaining alternates here,
+                # bounded by MAX_PEERS_RACE; unselected peers'
+                # alternates stay for later batches.
+                _selected_ids = {b["peer_id"] for b in batch}
+                _in_batch = {(b["peer_id"], tuple(b["addr"]))
+                             for b in batch}
+                for b in candidates:
+                    if len(batch) >= MAX_PEERS_RACE:
+                        break
+                    if b["peer_id"] in _selected_ids and (
+                            b["peer_id"], tuple(b["addr"])) \
+                            not in _in_batch:
+                        batch.append(b)
+                        _in_batch.add((b["peer_id"],
+                                       tuple(b["addr"])))
                 tried.update((b["peer_id"], tuple(b["addr"]))
                              for b in batch)
                 futs = [f for f in (_pool_submit(_PREPARE_POOL,
