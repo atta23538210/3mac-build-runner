@@ -133,6 +133,7 @@ import bisect
 import copy
 import contextlib
 import errno
+from fractions import Fraction
 try:
     import fcntl
 except ImportError:                      # non-POSIX: in-process lock only
@@ -2023,11 +2024,12 @@ def _is_small_point(pt):
 # check below.
 _WEAK_POINT_LIMIT = 1 << 22
 _WEAK_STEP = None
+_WEAK_STEP_POS = None
 _weak_point_cache = {}
 
 
 def _is_weak_point(pt):
-    global _WEAK_STEP
+    global _WEAK_STEP, _WEAK_STEP_POS
     if pt is None:
         return False
     cached = _weak_point_cache.get(pt)
@@ -2036,15 +2038,42 @@ def _is_weak_point(pt):
     if _WEAK_STEP is None:
         _q = scalar_mult(_SMALL_POINT_LIMIT)
         _WEAK_STEP = (_q[0], P - _q[1], 1)   # -(65536*G)
+        _WEAK_STEP_POS = (_q[0], _q[1], 1)   # +(65536*G)
+    # candidate10 (attack M18): -(k)G shares kG's x, but the
+    # BSGS walk pt - i*65536G only lands in the baby x-set for
+    # positive k; the negative range -(65537..2^22) passed.
+    # x(-pt - i*65536G) == x(pt + i*65536G), so walk both
+    # directions and test both sequences against the baby set.
     pts = []
-    cur = (pt[0], pt[1], 1)
     weak = False
-    for _ in range(_WEAK_POINT_LIMIT // _SMALL_POINT_LIMIT):
-        if cur is None:            # pt == i*65536*G exactly
-            weak = True
+    for _step in (_WEAK_STEP, _WEAK_STEP_POS):
+        cur = (pt[0], pt[1], 1)
+        for _ in range(_WEAK_POINT_LIMIT // _SMALL_POINT_LIMIT):
+            if cur is None:        # pt == +/-i*65536*G exactly
+                weak = True
+                break
+            pts.append(cur)
+            # Mixed Jacobian+affine addition (step Z=1):
+            # same result as _jadd, fewer field multiplies --
+            # the two-direction walk must not double the
+            # per-fresh-key cost prepare pays.
+            _x1, _y1, _z1 = cur
+            _z1z1 = _z1 * _z1 % P
+            _u2 = _step[0] * _z1z1 % P
+            if _x1 == _u2:
+                cur = _jadd(cur, _step)
+            else:
+                _s2 = _step[1] * _z1 % P * _z1z1 % P
+                _h = (_u2 - _x1) % P
+                _r = (_s2 - _y1) % P
+                _hh = _h * _h % P
+                _hhh = _h * _hh % P
+                _nx = (_r * _r - _hhh - 2 * _x1 * _hh) % P
+                cur = (_nx,
+                       (_r * (_x1 * _hh - _nx) - _y1 * _hhh) % P,
+                       _h * _z1 % P)
+        if weak:
             break
-        pts.append(cur)
-        cur = _jadd(cur, _WEAK_STEP)
     if not weak and pts:
         zs = [p[2] for p in pts]
         pref = [1] * (len(zs) + 1)
@@ -2129,7 +2158,7 @@ def _valid_blob(blob):
         return False
     return (set(blob) == fields
             and _is_str(blob["eph"], 1, 128)
-            and _is_str(blob["ct"], 1, MAX_CT * 2)
+            and _is_str(blob["ct"], 1, MAX_ORDER * 2)
             and _is_str(blob["tag"], 1, 128))
 
 
@@ -2149,9 +2178,12 @@ def decrypt_with(keypair: KeyPair, blob: dict,
     if _is_weak_point(eph_pub) or eph_pub == keypair.pub \
             or _is_weak_point(keypair.pub):
         raise ValueError("degenerate ephemeral/recipient key")
-    ct = _b64d(blob["ct"], max_len=MAX_CT * 2)
+    # candidate10 (attack M17): decrypt cap == encrypt cap
+    # (MAX_ORDER); MAX_CT let a crafted blob carry 1.5x the
+    # order limit into storage/decrypt.
+    ct = _b64d(blob["ct"], max_len=MAX_ORDER * 2)
     tag = _b64d(blob["tag"], max_len=128)
-    if not (1 <= len(ct) <= MAX_CT) or len(tag) != 32:
+    if not (1 <= len(ct) <= MAX_ORDER) or len(tag) != 32:
         raise ValueError("bad blob size")
     shared_pt = scalar_mult(keypair.priv, eph_pub)
     if shared_pt is None or shared_pt == keypair.pub:
@@ -2216,6 +2248,9 @@ def decrypt_with(keypair: KeyPair, blob: dict,
 
 
 # --------------------------------------------------------------- helpers ----
+_CANONICAL_ESCAPE_RE = re.compile(r'[\x00-\x1f"\\]')
+
+
 def _canonical_check(obj, depth=0, budget=None):
     """Strict JSON value check for signing bytes (I5): only str-keyed
     dicts, lists, str (no lone surrogates), bool, None, bounded ints.
@@ -2242,14 +2277,27 @@ def _canonical_check(obj, depth=0, budget=None):
             raise ValueError("canonical: int out of range")
         return False
     if type(obj) is str:
-        _enc_len = len(str.encode(obj, "utf-8"))
         if len(obj) > MAX_MSG:
             raise ValueError("canonical: string too large")
         if len(budget) > 1:
-            # escaped form is at most ~6x for control chars;
-            # count the raw bytes (the amplification vector)
-            # plus quotes -- fail closed before encoding.
-            budget[1] -= _enc_len + 2
+            # candidate10 (attack M15): budget the ESCAPED
+            # length, not raw bytes -- a control char emits
+            # 6 bytes (\u0001), short escapes/quote/backslash
+            # emit 2, so raw counting let output exceed the
+            # cap the budget exists to enforce.  Fast path:
+            # no escapable char (the protocol norm) costs
+            # one C regex scan, not 34 count() scans.
+            _enc_len = len(obj) if obj.isascii() \
+                else len(str.encode(obj, "utf-8"))
+            _extra = 0
+            if _CANONICAL_ESCAPE_RE.search(obj) is not None:
+                _extra = obj.count('"') + obj.count("\\")
+                for _c in "\b\f\n\r\t":
+                    _extra += obj.count(_c)
+                for _cp in range(0x20):
+                    if chr(_cp) not in "\b\f\n\r\t":
+                        _extra += 5 * obj.count(chr(_cp))
+            budget[1] -= _enc_len + _extra + 2
             if budget[1] < 0:
                 raise ValueError("canonical: output too large")
         return False
@@ -2392,7 +2440,12 @@ def _display_text_ok(v):
         # (CGJ, Arabic signs, Khmer inherent, Mongolian FVS,
         # variation selectors) render nothing yet mint a
         # distinct region/label/address/crid identity.
+        # candidate10 (attack M06): spacing combining marks
+        # that render nothing on an Arabic/Latin base
+        # (musical stem U+1D165/U+1D166, Hangul tone
+        # U+302E/U+302F) mint a distinct item/label/address.
         if ch in _BLANK_FILLERS or ch in "\ufffc\ufffd" \
+                or ch in "\U0001d165\U0001d166\u302e\u302f" \
                 or unicodedata.category(ch) in (
                 "Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn") \
                 or "\u034f" == ch or "\u0610" <= ch <= "\u061a" \
@@ -2425,6 +2478,17 @@ def _canonical_ws_ok(v):
     return type(v) is str and v == " ".join(v.split())
 
 
+def _canonical_text_ok(v):
+    """candidate10 (attack M13): one canonical spelling for
+    label/address -- NFC-stable (cafe\u0301 decomposed is a
+    second identity for cafe\u00e9) and ASCII digits only
+    (Arabic-Indic/fullwidth digits split the fee address)."""
+    return type(v) is str \
+        and v == unicodedata.normalize("NFC", v) \
+        and not any(unicodedata.category(ch)[0] == "N"
+                    and ch not in "0123456789" for ch in v)
+
+
 def _region_ok(v):
     """candidate8 (attack K07): one canonical region spelling.
     Edge/double/NBSP whitespace and Latin uppercase split
@@ -2432,9 +2496,15 @@ def _region_ok(v):
     canonical form (single ASCII spaces, no edge space,
     casefold-stable) is accepted.
     candidate9 (attack L04): Arabic tashkeel (Mn marks) split
-    discovery the same way -- refused in region."""
+    discovery the same way -- refused in region.
+    candidate10 (attacks M11/M12): compatibility forms
+    (Arabic presentation forms, fullwidth Latin) and
+    non-ASCII digit scripts split discovery the same way --
+    region must be NFKC-stable with ASCII digits only."""
     return _is_str(v, 1, 64) and _display_text_ok(v) \
         and _canonical_ws_ok(v) and v == v.casefold() \
+        and v == unicodedata.normalize("NFKC", v) \
+        and _canonical_text_ok(v) \
         and not any(unicodedata.category(ch)[0] == "M"
                     for ch in v)
 
@@ -2726,6 +2796,10 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
         if target.version == 6 and any(
                 target in ipaddress.ip_network(_net) for _net in (
                     "fec0::/10", "3fff::/20", "2001:20::/28",
+                    # candidate10 (attack M20): AS112 IPv6
+                    # anycast, v6 twin of the v4 AS112 ranges
+                    # refused in candidate9.
+                    "2620:4f:8000::/48",
                     "2001::/23")):
             # 2001::/23 exceptions that ARE global: 2001:1::1/128
             # etc. are not peer destinations; fail closed.
@@ -2768,6 +2842,21 @@ def _strict_json(raw: bytes):
         raise ValueError("bad json input")
     if True:
         depth, in_str, esc = 0, False, False
+        # candidate10 (attack M16): node/token cap in the
+        # pre-scan -- separators (`,`/`:` outside strings)
+        # bound element/entry count before json.loads can
+        # amplify 1MB of float literals into ~9MB of objects.
+        # Legit protocol/state JSON runs >=~8 bytes/token
+        # (long keys, hashes, padded orders); dense literal
+        # lists run 4.  Floor keeps small documents free.
+        _tokens = 0
+        _token_cap = max(16384, len(raw) // 6)
+        # C-speed upper bound (separators inside strings
+        # included): under the cap, exact counting in the
+        # Python pre-scan loop is skipped entirely.
+        if bytes(raw).count(b",") + bytes(raw).count(b":") \
+                <= _token_cap:
+            _token_cap = None
         for byte in bytes(raw):
             if in_str:
                 if esc:
@@ -2784,6 +2873,10 @@ def _strict_json(raw: bytes):
                     raise ValueError("json too deeply nested")
             elif byte in (0x7D, 0x5D):      # } ]
                 depth -= 1
+            elif byte in (0x2C, 0x3A) and _token_cap is not None:
+                _tokens += 1
+                if _tokens > _token_cap:
+                    raise ValueError("json too many nodes")
     def no_dupes(pairs):
         obj = {}
         for k, v in pairs:
@@ -4317,6 +4410,7 @@ def _beacon_shape_ok(b, addr_mode="simulation", paired_hosts=()):
         if not _is_str(b["label"], 1, 64) \
                 or not _display_text_ok(b["label"]) \
                 or not _canonical_ws_ok(b["label"]) \
+                or not _canonical_text_ok(b["label"]) \
                 or not _region_ok(b["region"]):
             return False
         if not _valid_addr(b["addr"], min_port=1024,
@@ -6962,6 +7056,30 @@ class Phone:
         # own lifetime.
         self._seen_fetch_quarantined = {}
         self._seen_proof_quarantined = {}
+        # candidate10 (attack-candidate9 round-3 M15): entries
+        # already durable as lines in the CURRENT seen journal,
+        # (kind, (pub, req, order_id)) -> newest journaled ts.
+        # _persist_seen skips re-appending an entry the journal
+        # already holds at an equal-or-newer ts (the same entry
+        # persisted 1,000x used to grow the journal by 1,000
+        # lines / 208,000 bytes for zero extra evidence).
+        # Populated ONLY from journal lines actually read back
+        # (_load_seen_journal replaces it wholesale) and from
+        # appends that landed -- never from the in-memory
+        # windows, which callers set BEFORE persisting, so a
+        # window entry is not yet durable evidence.  Cleared
+        # when compaction truncates the journal (the folded
+        # windows move to the state file; a later repeat then
+        # appends one fresh line instead of trusting a mark
+        # whose line no longer exists).
+        self._seen_journaled = {}
+        # candidate10 (attack-candidate9 round-3 M20): set at
+        # the END of stop(), after handlers and in-flight saves
+        # drain; durable writers (_save_state, _persist_seen,
+        # _executed_record on a stateful phone) refuse after it,
+        # so a stopped phone's files stay byte-identical like a
+        # stopped meeting point's already did.
+        self._stopped = False
         self._quar_persisted = False  # fix-prep 12/19
         self._proof_rate = {}      # pub -> [tokens, monotonic ts]
         self._fetch_rate = {}      # pub -> [tokens, monotonic ts]
@@ -7127,6 +7245,18 @@ class Phone:
                 if remaining <= 0:
                     break
                 self._saves_cv.wait(timeout=remaining)
+            # candidate10 (M20): freeze durable writes only
+            # AFTER the drain above, still under _saves_cv so
+            # the flag set and _save_state's check-and-register
+            # are atomic against each other: a save that
+            # registered before this point was waited for (or
+            # hit the strict 5s bound, as before), and a save
+            # starting after it refuses instead of advancing
+            # the generation past the operator's final state.
+            # In-flight handlers are unaffected: server.stop()
+            # already drained them, and they check server.alive
+            # before any durable write.
+            self._stopped = True
         _unregister_live_phone(self)
 
     @property
@@ -7645,9 +7775,34 @@ class Phone:
                 _exec_expected_count = executed_in["count"]
                 _exec_sidecar_file = _executed_sidecar_path(
                     self.state_path)
-                if _exec_sidecar_file is not None \
-                        and not os.path.lexists(_exec_sidecar_file) \
-                        and _exec_expected_count <= EXECUTED_TAIL_KEEP:
+
+                def _rebuild_from_tail():
+                    # The tail is the complete set (count fits in
+                    # it): rebuild the index from the MACed tail
+                    # and rewrite the sidecar whole on the next
+                    # save.  Bookkeeping mirrors the missing-
+                    # sidecar rebuild exactly.
+                    self._executed_sidecar_sha = None
+                    self._executed_sidecar_records = 0
+                    self._executed_sidecar_hasher = hashlib.sha256()
+                    self._executed_pending = []
+                    self._executed_sidecar_complete_len = 0
+                    self._executed_sidecar_rebuild = True
+                    return dict(executed_in["tail"])
+
+                _tail_complete = \
+                    _exec_expected_count <= EXECUTED_TAIL_KEEP
+                _sidecar_unusable = False
+                if _exec_sidecar_file is not None:
+                    if not os.path.lexists(_exec_sidecar_file):
+                        _sidecar_unusable = True
+                    else:
+                        try:
+                            _sidecar_unusable = not _stat_isreg(
+                                os.lstat(_exec_sidecar_file).st_mode)
+                        except OSError:
+                            _sidecar_unusable = True
+                if _sidecar_unusable and _tail_complete:
                     # v13.26-fix (round-7 merge): the sidecar was
                     # not copied with the state file (same-device
                     # path migration copies state + .lock + .seen
@@ -7662,13 +7817,19 @@ class Phone:
                     # after this branch still guards a forged
                     # summary: a tail shorter than the claimed
                     # count fails as a count mismatch.)
-                    executed = dict(executed_in["tail"])
-                    self._executed_sidecar_sha = None
-                    self._executed_sidecar_records = 0
-                    self._executed_sidecar_hasher = hashlib.sha256()
-                    self._executed_pending = []
-                    self._executed_sidecar_complete_len = 0
-                    self._executed_sidecar_rebuild = True
+                    # candidate10 (attack-candidate9 round-3 M6):
+                    # a sidecar replaced live by a directory (or
+                    # any non-regular file: FIFO, symlink, device)
+                    # is the same loss shape as a missing sidecar
+                    # -- unreadable, not evidence -- so it takes
+                    # the same tail rebuild instead of corrupting
+                    # the whole phone and dropping the anchored
+                    # tail from memory.  The next save still
+                    # refuses explicitly while the non-regular
+                    # path sits there (_save_state_inner), so no
+                    # write is acked until an operator removes it
+                    # and the rebuild can land.
+                    executed = _rebuild_from_tail()
                 else:
                     try:
                         executed = _load_executed_union()
@@ -7676,12 +7837,39 @@ class Phone:
                         # v13.27-fix (D, R7-I3): maybe only
                         # unanchored records are wrong -- try the
                         # trim once and reload; anything the trim
-                        # refuses still fails closed below.
+                        # refuses still fails closed below.  A
+                        # readable sidecar whose anchored bytes
+                        # were tampered with (hash mismatch) is
+                        # exactly that refusal, even when the tail
+                        # is complete: the pinned boundary is that
+                        # anchor tampering bricks the phone
+                        # (test_i3_sidecar_anchor_tamper_still_
+                        # fails_closed), and candidate10 M6 does
+                        # not move it.
                         if not _try_trim_unanchored_sidecar(
                                 self.state_path, _exec_summary):
                             raise
                         executed = _load_executed_union()
                         self._executed_sidecar_trimmed = True
+                    except OSError:
+                        # candidate10 (M6): an unreadable sidecar
+                        # (permission/device error, or a race that
+                        # swapped it for a non-regular file after
+                        # the lstat above) raises OSError, not
+                        # ValueError, and used to skip every
+                        # recovery and corrupt the phone even
+                        # when the MACed tail held the whole
+                        # index.  Unreadable is the missing-sidecar
+                        # loss shape, not tampered evidence: when
+                        # the tail is complete it is authoritative
+                        # on its own, so rebuild from it exactly
+                        # like the missing case.  Past the tail
+                        # the missing digests cannot be
+                        # reconstructed and the failure still
+                        # fails closed.
+                        if not _tail_complete:
+                            raise
+                        executed = _rebuild_from_tail()
             else:
                 if len(executed_in) > MAX_EXECUTED_INDEX or not all(
                         _is_hex(d, 64) and _is_int(ts)
@@ -7787,8 +7975,8 @@ class Phone:
                 pub_from_b64(rec["customer_pub"])
                 pub_from_b64(rec["restaurant_pub"])
                 pub_from_b64(rec["blob"]["eph"])
-                ct = _b64d(rec["blob"]["ct"], max_len=MAX_CT * 2)
-                if not (1 <= len(ct) <= MAX_CT) \
+                ct = _b64d(rec["blob"]["ct"], max_len=MAX_ORDER * 2)
+                if not (1 <= len(ct) <= MAX_ORDER) \
                         or len(_b64d(rec["blob"]["tag"],
                                      max_len=128)) != 32:
                     raise ValueError("corrupt stored blob")
@@ -8323,6 +8511,11 @@ class Phone:
             tombstone = self._read_tombstone()
             if tombstone and tombstone[2]:
                 self._state_corrupt = True
+            # candidate10 (M15): no journal, no journaled marks
+            # -- a repeat persist must attempt the append (and
+            # surface the recreation/error), never skip on a
+            # mark whose line is gone.
+            self._seen_journaled = {}
             return
         try:
             with _file_lock(jpath, os.O_RDWR, create=False) as fh:
@@ -8346,6 +8539,7 @@ class Phone:
             qfetch = dict(self._seen_fetch_quarantined)
             qproof = dict(self._seen_proof_quarantined)
             _journal_macs = []
+            _journaled = {}
             for line in raw.splitlines():
                 entry = _strict_json(line)
                 if not isinstance(entry, list) or len(entry) != 6:
@@ -8359,6 +8553,15 @@ class Phone:
                         or not hmac.compare_digest(
                             mac, self._seen_journal_mac(entry[:5])):
                     raise ValueError("corrupt seen journal entry")
+                # candidate10 (M15): this MAC-valid line is
+                # durable evidence in the current journal, so a
+                # repeat persist at an equal-or-older ts needs
+                # no second line.  Collected locally and only
+                # installed after the whole journal validates
+                # (rollback anchor included) below.
+                _jk = (kind, (pub, req, oid))
+                if _journaled.get(_jk, -1) < ts:
+                    _journaled[_jk] = ts
                 if ts > now_s():
                     # fix-prep 12/19: as parse_seen -- any future
                     # ts is jump-recorded, quarantine bucket.
@@ -8451,19 +8654,61 @@ class Phone:
             self._seen_fetch, self._seen_proof = fetch, proof
             self._seen_fetch_quarantined = qfetch
             self._seen_proof_quarantined = qproof
+            # candidate10 (M15): replace, never merge -- the
+            # journal just read is the whole truth about which
+            # lines exist now (a twin's compaction truncates it,
+            # and stale marks must not skip appends whose lines
+            # that truncation removed).
+            self._seen_journaled = _journaled
         except _EXPECTED_ERRORS:
             # Unified with every other boundary: any expected
             # malformed-input failure is corruption (fail closed);
             # programming errors (RuntimeError lock inversion,
             # MemoryError) still surface instead of being hidden.
             self._state_corrupt = True
+            # candidate10 (M15): a journal that failed validation
+            # vouches for no lines; clear the marks so a repeat
+            # persist attempts the write and surfaces the error
+            # instead of silently skipping.
+            self._seen_journaled = {}
 
     def _persist_seen(self, kind, key, ts):
         if not self.state_path:
             return
+        # candidate10 (M20): a stopped phone writes nothing
+        # durable; the caller treats this like any save failure
+        # and refuses the fetch/proof instead of acking it.
+        if getattr(self, "_stopped", False):
+            raise OSError(
+                "phone stopped: refusing durable seen write")
         if kind not in ("fetch", "proof") or not _is_int(ts):
             raise ValueError("bad seen entry")
         jpath = self.state_path + ".seen"
+        # candidate10 (M15): dedupe at append time.  If the
+        # current journal already holds this exact entry at an
+        # equal-or-newer ts, that line is the durable evidence
+        # (a newer ts only extends the replay window, so an
+        # older-or-equal repeat adds nothing) and re-appending
+        # it is pure disk/write growth -- measured 1,000 lines
+        # / 208,000 bytes for 1,000 repeats of one entry.  A
+        # strictly newer ts still appends (it extends the
+        # window).  The skip is taken only while the journal
+        # is still a regular file: a journal deleted or
+        # replaced live (e.g. by a directory, attack M5) falls
+        # through to the append path, which recreates it or
+        # raises explicitly exactly as before; a journal
+        # truncated behind our back is caught by the tombstone
+        # anchor on the next load, fail-closed.
+        _journaled = getattr(self, "_seen_journaled", None)
+        if _journaled is None:
+            _journaled = self._seen_journaled = {}
+        _jk = (kind, (key[0], key[1], key[2]))
+        if _journaled.get(_jk, -1) >= ts:
+            try:
+                if _stat_isreg(os.lstat(jpath).st_mode):
+                    return
+            except OSError:
+                pass
         entry = [kind, key[0], key[1], key[2], ts]
         _entry_mac = self._seen_journal_mac(entry)
         line = canonical(entry + [_entry_mac]) + b"\n"
@@ -8501,6 +8746,19 @@ class Phone:
             # swapped back in as current.
             _count = fh.read(
                 os.fstat(fh.fileno()).st_size).count(b"\n")
+            # candidate10 (M15): the line is durable now, so it
+            # vouches for itself on repeats.  A compaction just
+            # truncated every earlier line away (folded into
+            # the state file by the _save_state above), so its
+            # marks are cleared first -- a repeat of a folded
+            # entry appends one fresh line rather than trusting
+            # a mark whose line no longer exists.  Done only
+            # after the write+fsync landed: a failed append
+            # leaves the marks untouched and a retry re-appends.
+            if _compacted:
+                _journaled.clear()
+            if _journaled.get(_jk, -1) < ts:
+                _journaled[_jk] = ts
             if not size:
                 # First creation: the directory entry itself must be
                 # durable before the blob/proof is returned, else
@@ -8910,6 +9168,17 @@ class Phone:
             return
         me = threading.current_thread()
         with self._saves_cv:
+            # candidate10 (M20): check-and-register atomically
+            # against stop()'s flag set (same condition lock):
+            # a save starting after stop() drained refuses
+            # explicitly and writes nothing, instead of
+            # advancing the durable generation past the state
+            # the operator froze.  Callers already treat an
+            # OSError here as "state save failed" and refuse
+            # the operation, so nothing is acked undurably.
+            if getattr(self, "_stopped", False):
+                raise OSError(
+                    "phone stopped: refusing durable state write")
             self._save_threads.add(me)
         try:
             with _state_save_lock(self.state_path):
@@ -9465,7 +9734,7 @@ class Phone:
         try:
             pub_from_b64(msg["customer_pub"])
             pub_from_b64(msg["restaurant_pub"])
-            ct = _b64d(msg["blob"]["ct"], max_len=MAX_CT * 2)
+            ct = _b64d(msg["blob"]["ct"], max_len=MAX_ORDER * 2)
             pub_from_b64(msg["blob"]["eph"])
             if msg["blob"].get("v") == 5 and (
                     msg["blob"]["eph"] == msg["restaurant_pub"]
@@ -9498,7 +9767,7 @@ class Phone:
             # commit to a revision.  A different CUSTOMER
             # re-presenting the blob is still only caught at
             # the restaurant (customer check above).
-            if not (1 <= len(ct) <= MAX_CT) \
+            if not (1 <= len(ct) <= MAX_ORDER) \
                     or len(_b64d(msg["blob"]["tag"], max_len=128)) != 32:
                 return {"error": "bad blob size"}
         except _EXPECTED_ERRORS:
@@ -10637,6 +10906,15 @@ class Phone:
         _save_state_inner does that (pending append) after the
         state file lands, and a failed save rolls the digest back
         out of memory here via the caller's pop."""
+        # candidate10 (M20): on a stateful phone this record is
+        # pending durable evidence; after stop() it must refuse
+        # like the save that would flush it, not mutate memory
+        # a late writer could then try to persist.  In-memory
+        # phones (no state_path) have no durable file to freeze
+        # and keep the old behaviour.
+        if self.state_path and getattr(self, "_stopped", False):
+            raise OSError(
+                "phone stopped: refusing executed record")
         digest = self._executed_digest(customer_pub, nonce)
         if digest in self._executed:
             self._executed[digest] = ts
@@ -12878,8 +13156,14 @@ class Phone:
             # delivery address (see the v13.22-fix-A report: seven
             # old tests did exactly that and need address=...).
             raise ValueError("quote address required")
+        # candidate10 (attacks M14/M13): issuance checks the
+        # same canonical form validation enforces -- a quote
+        # signed for a double/edge/NBSP-space or non-NFC /
+        # non-ASCII-digit address was dead on arrival.
         if not _is_str(address, 1, 512) \
-                or not _display_text_ok(address):
+                or not _display_text_ok(address) \
+                or not _canonical_ws_ok(address) \
+                or not _canonical_text_ok(address):
             raise ValueError("bad quote address")
         total = subtotal + delivery_fee_piasters \
             + service_fee_piasters - discount_piasters
@@ -12980,19 +13264,68 @@ class Phone:
         # verify budget, so cheap junk cannot crowd genuine peers
         # out even when it fills most of the shuffled window.
         verify_budget = 128
+        deferred = []
         for b in candidates:
             if len(peers) >= 32 or verify_budget <= 0:
                 break
             if not _beacon_shape_ok(b, self.addr_mode,
                                      self._paired_hosts) \
-                    or b["pub"] in seen_pub \
                     or b["peer_id"] == self.peer_id \
                     or b["peer_id"] == restaurant_beacon["peer_id"]:
+                continue
+            if b["pub"] in seen_pub:
+                # candidate10-r2 (attack candidate9 round2 M05): a
+                # duplicate beacon for an already-verified peer is
+                # not junk to drop -- after a restart the list can
+                # hold the peer's stale beacon (dead address) AND
+                # its fresh one, and dropping whichever shuffled
+                # second made prepare fail on the dead address
+                # despite enough live distinct peers.  Defer it
+                # unverified (a forged-duplicate flood must not
+                # spend the primary verify budget above) and
+                # verify it below under its own small budget.
+                deferred.append(b)
                 continue
             verify_budget -= 1
             if beacon_ok(b, self.addr_mode, self._paired_hosts):
                 peers.append(b)
                 seen_pub.add(b["pub"])
+        # Verify deferred duplicates as fallback addresses for their
+        # peer: at most 3 distinct extra addresses per peer, 32
+        # verifies total, highest seq first.  The highest-seq
+        # verified beacon becomes the peer's primary (never
+        # downgrade to a stale address, as in discover/refresh);
+        # the rest stay as alternates the store race falls back to
+        # when the primary address fails -- which also covers a
+        # restart that lost state and reset seq, where the fresh
+        # beacon is NOT the highest-seq one.  Alternates never
+        # count as extra peers: receipts still dedupe by
+        # peer_id/pub, so one peer cannot fake two receipts.
+        peer_alternates = []
+        if deferred and peers:
+            primary_at = {b["peer_id"]: i for i, b in enumerate(peers)}
+            alt_budget = 32
+            alt_counts = {}
+            kept_addrs = {b["peer_id"]: {tuple(b["addr"])}
+                          for b in peers}
+            for b in sorted(deferred, key=lambda x: x["seq"],
+                            reverse=True):
+                if alt_budget <= 0:
+                    break
+                pid = b["peer_id"]
+                if pid not in primary_at \
+                        or tuple(b["addr"]) in kept_addrs[pid] \
+                        or alt_counts.get(pid, 0) >= 3:
+                    continue
+                alt_budget -= 1
+                if beacon_ok(b, self.addr_mode, self._paired_hosts):
+                    peer_alternates.append(b)
+                    kept_addrs[pid].add(tuple(b["addr"]))
+                    alt_counts[pid] = alt_counts.get(pid, 0) + 1
+            for j, b in enumerate(peer_alternates):
+                i = primary_at[b["peer_id"]]
+                if b["seq"] > peers[i]["seq"]:
+                    peers[i], peer_alternates[j] = b, peers[i]
         crid = order.get("client_request_id")
         hash_salt = self._order_salt(crid, restaurant_beacon["peer_id"])
         plain = canonical(self._order_wrapper(order, hash_salt))
@@ -13259,7 +13592,10 @@ class Phone:
         # Race in bounded batches: a first batch of dead/fake-address
         # beacons (validly signed, unreachable) must not sink prepare
         # when later candidates are genuine. Each batch is host-diverse
-        # selected; tried peers are never retried in this prepare.
+        # selected; a tried ADDRESS is never retried in this prepare,
+        # but the same peer's alternate verified address (M05 above)
+        # is a later candidate, and a peer that already receipted is
+        # never raced again through any of its addresses.
         tried = set()
         # Overall deadline: batches of slow peers must not stretch
         # prepare unboundedly (each store_on is up to 3 timed RPCs,
@@ -13267,8 +13603,11 @@ class Phone:
         race_deadline = time.monotonic() + 12.0
         try:
             while len(receipts) < need:
-                candidates = [b for b in peers
-                              if b["peer_id"] not in tried]
+                have = {r["peer_id"] for r in receipts}
+                candidates = [b for b in peers + peer_alternates
+                              if b["peer_id"] not in have
+                              and (b["peer_id"], tuple(b["addr"]))
+                              not in tried]
                 if not candidates:
                     break
                 remaining = race_deadline - time.monotonic()
@@ -13276,7 +13615,17 @@ class Phone:
                     store_errors.append("prepare deadline exceeded")
                     break
                 batch = self._select_peers(candidates, need)
-                tried.update(b["peer_id"] for b in batch)
+                # One address per peer per batch (primaries precede
+                # alternates in candidates): racing two addresses
+                # of one peer at once would waste a race slot on a
+                # receipt that dedupes to one anyway; the other
+                # address remains for the next batch if this fails.
+                in_batch = set()
+                batch = [b for b in batch
+                         if b["peer_id"] not in in_batch
+                         and not in_batch.add(b["peer_id"])]
+                tried.update((b["peer_id"], tuple(b["addr"]))
+                             for b in batch)
                 futs = [f for f in (_pool_submit(_PREPARE_POOL,
                                                   store_on, b)
                                     for b in batch) if f is not None]
@@ -15802,11 +16151,83 @@ _NAME_CONFUSABLES = {
     "\u2c81": "a", "\u2c83": "b", "\u2c85": "e",
     "\u2c8b": "k", "\u2c8d": "m", "\u2c8f": "n",
     "\u2ca3": "p", "\u2ca5": "c", "\u2ca7": "t",
+    # candidate10 (attack M05): Cherokee homoglyphs of Latin
+    # capitals (\u13df\u13aa\u13e6\u13ac renders CAKE,
+    # \u13a0\u13e2\u13e2\u13de\u13ac renders APPLE).
+    "\u13a0": "A", "\u13aa": "A", "\u13ac": "E",
+    "\u13bb": "H", "\u13be": "O", "\u13c0": "G",
+    "\u13c3": "Z", "\u13da": "S", "\u13de": "L",
+    "\u13df": "C", "\u13e2": "P", "\u13e6": "K",
+    "\u13d4": "T", "\u13d9": "V", "\u13b7": "M",
+    "\u13a1": "R", "\u13ef": "W", "\u13b3": "W",
     "\u2ca9": "y", "\u2cab": "x", "\u0561": "a",
     "\u0565": "e", "\u0578": "n", "\u057d": "u",
     "\u057f": "t", "\u0581": "g", "\u04d5": "a",
     "\u0454": "e", "\u0457": "i", "\u0501": "d",
 }
+
+
+_ITEM_NUM_WORDS = {
+    "\u0635\u0641\u0631": Fraction(0),
+    "\u0648\u0627\u062d\u062f": Fraction(1),
+    "\u0648\u0627\u062d\u062f\u0647": Fraction(1),
+    "\u0627\u062b\u0646\u064a\u0646": Fraction(2),
+    "\u0627\u062b\u0646\u0627\u0646": Fraction(2),
+    "\u0627\u062a\u0646\u064a\u0646": Fraction(2),
+    "\u062b\u0644\u0627\u062b\u0647": Fraction(3),
+    "\u062b\u0644\u0627\u062b": Fraction(3),
+    "\u0627\u0631\u0628\u0639\u0647": Fraction(4),
+    "\u0627\u0631\u0628\u0639": Fraction(4),
+    "\u062e\u0645\u0633\u0647": Fraction(5),
+    "\u062e\u0645\u0633": Fraction(5),
+    "\u0633\u062a\u0647": Fraction(6),
+    "\u0633\u062a": Fraction(6),
+    "\u0633\u0628\u0639\u0647": Fraction(7),
+    "\u0633\u0628\u0639": Fraction(7),
+    "\u062b\u0645\u0627\u0646\u064a\u0647": Fraction(8),
+    "\u062b\u0645\u0627\u0646\u064a": Fraction(8),
+    "\u062a\u0633\u0639\u0647": Fraction(9),
+    "\u062a\u0633\u0639": Fraction(9),
+    "\u0639\u0634\u0631\u0647": Fraction(10),
+    "\u0639\u0634\u0631": Fraction(10),
+    "\u0646\u0635\u0641": Fraction(1, 2),
+    "\u0646\u0635": Fraction(1, 2),
+    "\u0631\u0628\u0639": Fraction(1, 4),
+    "\u062b\u0644\u062b": Fraction(1, 3),
+    "\u0633\u062f\u0633": Fraction(1, 6),
+}
+_ITEM_UNITS = {}
+for _aliases, _factor, _base in (
+        (("\u0645\u0644", "ml", "\u0645\u0644\u064a\u0644\u062a\u0631"),
+         Fraction(1), "\u0645\u0644"),
+        (("\u0644\u062a\u0631", "\u0644", "l", "liter", "litre",
+          "liters", "litres"), Fraction(1000), "\u0645\u0644"),
+        (("\u062c\u0645", "g", "gm", "gram", "grams",
+          "\u062c\u0631\u0627\u0645", "\u063a\u0631\u0627\u0645"),
+         Fraction(1), "\u062c\u0645"),
+        (("\u0643\u062c\u0645", "kg", "\u0643\u064a\u0644\u0648",
+          "\u0643\u064a\u0644\u0648\u062c\u0631\u0627\u0645",
+          "\u0643\u064a\u0644\u0648\u063a\u0631\u0627\u0645"),
+         Fraction(1000), "\u062c\u0645"),
+        (("\u0637\u0646", "ton", "tonne"),
+         Fraction(1000000), "\u062c\u0645"),
+        (("\u0645\u062c\u0645", "mg"),
+         Fraction(1, 1000), "\u062c\u0645"),
+        (("\u062c\u0646\u064a\u0647", "\u062c", "egp"),
+         Fraction(1), "\u062c\u0646\u064a\u0647"),
+        (("\u0642\u0631\u0634", "\u0642\u0631\u0648\u0634"),
+         Fraction(1, 100), "\u062c\u0646\u064a\u0647"),
+        (("\u0633\u0645", "cm"), Fraction(1), "\u0633\u0645"),
+        (("\u0645\u062a\u0631", "m"),
+         Fraction(100), "\u0633\u0645"),
+        (("\u0645\u0645", "mm"),
+         Fraction(1, 10), "\u0633\u0645"),
+        (("\u0643\u0645", "km"),
+         Fraction(100000), "\u0633\u0645"),
+        (("\u0642\u0637\u0639\u0647", "\u062d\u0628\u0647"),
+         Fraction(1), "\u0642\u0637\u0639\u0647")):
+    for _alias in _aliases:
+        _ITEM_UNITS[_alias] = (_factor, _base)
 
 
 def _item_name_key(name):
@@ -15832,12 +16253,41 @@ def _item_name_key(name):
               "\u2187": "50", "\u2188": "100000"}
     name = "".join(_roman.get(ch, ch) for ch in name)
     name = name.replace("\u00df", "ss").replace("\u1e9e", "SS")
+    # candidate10 (attacks M04/M07/M08): vulgar fractions to
+    # a protected fraction token (NFKD would split 1/2 into
+    # two words), alef-wasla to alef, hamza carriers unified
+    # (\u0645\u0633\u0624\u0648\u0644/\u0645\u0633\u0626\u0648\u0644,
+    # \u0634\u064a\u0621/\u0634\u0626 -- NFKD drops the hamza
+    # mark and leaves the carrier letter distinguishing),
+    # multiplication sign to x, & to the conjunction word.
+    for _vf, _frac in (("\u00bd", "1\x002"), ("\u00bc", "1\x004"),
+                       ("\u00be", "3\x004"), ("\u2153", "1\x003"),
+                       ("\u2154", "2\x003"), ("\u215b", "1\x008"),
+                       ("\u215c", "3\x008"), ("\u215d", "5\x008"),
+                       ("\u215e", "7\x008"), ("\u2155", "1\x005"),
+                       ("\u2156", "2\x005"), ("\u2157", "3\x005"),
+                       ("\u2158", "4\x005"), ("\u2159", "1\x006"),
+                       ("\u215a", "5\x006")):
+        name = name.replace(_vf, " " + _frac + " ")
+    name = name.replace("\u0671", "\u0627") \
+        .replace("\u064a\u0621", "\u0621") \
+        .replace("\u0624", "\u0621").replace("\u0626", "\u0621") \
+        .replace("\u00d7", "x").replace("&", " \u0648 ")
     key = unicodedata.normalize("NFKD", name)
     # candidate9 (attack L01): thousand separators between
     # digit groups are not a second size/price (1,000مل /
     # 1.000مل / ١٬٠٠٠مل == 1000مل).
     key = re.sub(r"(\d)[,.\u066c](\d{3})(?!\d)", r"\1\2", key)
     key = re.sub(r"(\d)[,.\u066c](\d{3})(?!\d)", r"\1\2", key)
+    # candidate10 (attack M04): protect decimal point /
+    # Arabic decimal separator and fraction slash between
+    # digits from the punctuation-separator fold below, so
+    # 0.5 / \u0661\u066b\u0665 / 1/2 survive as one quantity
+    # token (placeholders restored / parsed after the fold).
+    key = re.sub(r"(\d)[.\u066b](\d)",
+                 lambda m: m.group(1) + "\x01" + m.group(2), key)
+    key = re.sub(r"(\d)\s*[/\u2044\u00f7]\s*(\d)",
+                 lambda m: m.group(1) + "\x00" + m.group(2), key)
     key = "".join(_NAME_CONFUSABLES.get(ch, ch) for ch in key)
     # candidate7 (attacks A01/A03/A04): blank fillers dropped,
     # Arabic orthographic variants folded (ة/ه, ى/ي, tatweel,
@@ -15880,7 +16330,72 @@ def _item_name_key(name):
     words = [w[2:] if len(w) >= 5
              and w.startswith("\u0627\u0644")
              and w not in _al_keep else w for w in words]
+    # candidate10 (attack M08): standalone conjunction word
+    # (incl. & folded above) attaches to the next word, like
+    # the attached spelling (\u0643\u064a\u0643 & \u0634\u0648\u0643\u0648\u0644\u0627\u062a\u0629
+    # == \u0643\u064a\u0643 \u0648\u0634\u0648\u0643\u0648\u0644\u0627\u062a\u0629).
+    _merged = []
+    _i = 0
+    while _i < len(words):
+        if words[_i] == "\u0648" and _i + 1 < len(words):
+            _merged.append("\u0648" + words[_i + 1])
+            _i += 2
+        else:
+            _merged.append(words[_i])
+            _i += 1
+    words = _merged
+    # candidate10 (attacks M01-M04): unit aliases, exact unit
+    # conversions, Arabic number words and fraction words
+    # fold to one quantity in a base unit -- 500\u0645\u0644/500ml,
+    # 1\u0644\u062a\u0631/1000\u0645\u0644, 1\u0643\u062c\u0645/1000\u062c\u0645,
+    # \u0648\u0627\u062d\u062f/1, \u0646\u0635\u0641/0.5/\u00bd are one
+    # reading at one price.  Exact Fraction arithmetic, no
+    # float rounding in the comparison key.
+    def _qty(token):
+        try:
+            if "\x00" in token:
+                _a, _b = token.split("\x00")
+                return Fraction(int(_a), int(_b))
+            if "\x01" in token:
+                return Fraction(token.replace("\x01", "."))
+            return Fraction(int(token))
+        except (ValueError, ZeroDivisionError):
+            return None
+
+    _out_words = []
+    _i = 0
+    while _i < len(words):
+        _w = words[_i]
+        _q = _ITEM_NUM_WORDS.get(_w)
+        if _q is None and re.fullmatch(
+                r"\d+(?:\x01\d+)?(?:\x00\d+)?", _w):
+            _q = _qty(_w)
+        if _q is not None:
+            # quantity + following standalone unit word
+            if _i + 1 < len(words) \
+                    and words[_i + 1].lower() in _ITEM_UNITS:
+                _factor, _base = _ITEM_UNITS[words[_i + 1].lower()]
+                _out_words.append(str(_q * _factor) + _base)
+                _i += 2
+            else:
+                _out_words.append(str(_q))
+                _i += 1
+            continue
+        _m = re.fullmatch(
+            r"(\d+(?:\x01\d+)?(?:\x00\d+)?)"
+            r"([^\d\x00\x01+#]+)", _w)
+        if _m and _m.group(2).lower() in _ITEM_UNITS:
+            _q = _qty(_m.group(1))
+            if _q is not None:
+                _factor, _base = _ITEM_UNITS[_m.group(2).lower()]
+                _out_words.append(str(_q * _factor) + _base)
+                _i += 1
+                continue
+        _out_words.append(_w)
+        _i += 1
+    words = _out_words
     key = " ".join(words)
+    key = key.replace("\x00", "/").replace("\x01", ".")
     key = re.sub(r"(\d) (?=[^\d\s])", r"\1", key)
     return key
 
@@ -15968,7 +16483,9 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                     not _is_str(quote["address"], 1, 512)
                     or (not allow_legacy and (
                         not _display_text_ok(quote["address"])
-                        or not _canonical_ws_ok(quote["address"])))
+                        or not _canonical_ws_ok(quote["address"])
+                        or not _canonical_text_ok(
+                            quote["address"])))
                     or order.get("address") != quote["address"])):
             return False
         pub_from_b64(quote["restaurant_pub"])
@@ -16088,7 +16605,8 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
                             0 if allow_legacy else 1, 512)
                 or (not allow_legacy and (
                     not _display_text_ok(order["address"])
-                    or not _canonical_ws_ok(order["address"])))):
+                    or not _canonical_ws_ok(order["address"])
+                    or not _canonical_text_ok(order["address"])))):
             return False
         # candidate8 (attack K08): crid is an idempotency key;
         # trailing space / uppercase / en-dash spellings must
