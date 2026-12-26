@@ -19142,8 +19142,10 @@ def _item_name_key(name):
     # must not eat a Roman numeral (III is 3, not I).
     # hardening-price (AB06): a doubled Arabic letter is
     # the same spelling (كييك/عصيير/برجرر = كيك/عصير/برجر),
-    # like the 3+ elongation above.
+    # like the 3+ elongation above.  الله keeps its double
+    # lam: اله is a different word, not a spelling of it.
     words = [w if re.fullmatch(r"[IVXLCDM]{2,15}", w)
+             or w == "الله"
              else re.sub(r"([\u0600-\u06ff])\1+", r"\1",
                          re.sub(r"([^\d\W])\1{2,}",
                                 r"\1", w))
