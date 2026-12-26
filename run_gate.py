@@ -1,7 +1,7 @@
 import json, subprocess, sys
 
 chunk = sys.argv[1]
-mode = "validate"
+mode = "run100m"
 
 # Wrapper only: probe (attack_100m.py) and candidate (v13.py) unchanged.
 # Job logs need repo admin rights via API, so the compact summary is also
