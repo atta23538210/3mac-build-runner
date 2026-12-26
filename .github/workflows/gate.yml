@@ -1,7 +1,7 @@
 name: Serverless gate (Python)
 on:
   push:
-    branches: [muse/hardening-ad14]
+    branches: [muse/hardening-ae20]
   workflow_dispatch:
 permissions:
   contents: read
