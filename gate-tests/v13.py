@@ -12631,6 +12631,23 @@ class Phone:
                             {"cmd", "proto", "commit", "peer_addrs",
                              "receipts", "blob", "beacons"}):
             return {"error": "bad commit msg"}
+        # candidate25 from candidate22 (attack round2 AD14, high):
+        # a blob carrying any key beyond its version's exact field
+        # set (the same sets _valid_blob enforces) refuses the
+        # whole commit here, like an extra top-level field above.
+        # Before this, such a blob merely failed _valid_blob at
+        # the direct-blob site, was ignored, and the peer-fetch
+        # fallback delivered the genuine blob -- so a post-signing
+        # extra field still produced an accept.  An absent blob,
+        # and a blob with no extra key (even if otherwise
+        # unusable), keep the old fetch-fallback behaviour.
+        _blob = msg.get("blob")
+        if isinstance(_blob, dict):
+            _blob_fields = ({"v", "eph", "ct", "tag"}
+                            if _blob.get("v") in (3, 4)
+                            else {"v", "eph", "ct", "tag", "aad"})
+            if set(_blob) - _blob_fields:
+                return {"error": "bad commit msg"}
         commit = msg["commit"]
         if not isinstance(commit, dict) or set(commit) not in (
                 {"type", "order_id", "hash", "nonce", "revision",
