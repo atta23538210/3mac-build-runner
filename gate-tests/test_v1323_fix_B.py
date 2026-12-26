@@ -209,7 +209,7 @@ class World(unittest.TestCase):
         customer_pub = customer_pub or self.customer.key.pub_b64
         crids = []
         for i in range(n_fillers):
-            crid = "%s-%03d" % (prefix, i)
+            crid = "%s-%d" % (prefix, i)  # candidate12 P14: canonical crid (2026-12-26)
             filler = _order(crid, restaurant.peer_id)
             restaurant.orders_received.append(filler)
             restaurant._orders_customer.append(customer_pub)
@@ -287,17 +287,17 @@ class FixBTest(World):
 
     # -- N-B3: rehydrate re-queues an evicted order, same day ------
     def test_n_b3_rehydrate_does_not_requeue_evicted_order(self):
-        _o, _p, rec, done = self._full_flow("evict-000")
+        _o, _p, rec, done = self._full_flow("evict-0")
         self.assertEqual(done["state"], "ACCEPTED", done)
         blob = rec["blob"]
         order_hash = rec["commit"]["hash"]
         nonce = rec["commit"]["nonce"]
         accept_ts = done["accept"]["ts"]
-        # evict evict-000 from retention with the real trim
+        # evict evict-0 from retention with the real trim
         self._fill_retention_and_trim(self.restaurant, 256,
                                       prefix="nb3-fill")
         self.assertEqual(len(self.restaurant.orders_received), 256)
-        self.assertNotIn("evict-000",
+        self.assertNotIn("evict-0",
                          [o.get("client_request_id") for o in
                           self.restaurant.orders_received])
         # re-present immediately (same day, no jump, no restart)
@@ -318,12 +318,12 @@ class FixBTest(World):
         self.assertIn("accept", reply, reply)
         self.assertEqual(reply["accept"]["ts"], accept_ts, reply)
         self.assertEqual(len(self.restaurant.orders_received), 256)
-        self.assertIn("evict-000",
+        self.assertIn("evict-0",
                       [o.get("client_request_id") for o in
                        self.restaurant.orders_received])
         self.assertEqual(
             [o.get("client_request_id") for o in
-             self.restaurant.orders_received].count("evict-000"), 1,
+             self.restaurant.orders_received].count("evict-0"), 1,
             "rehydrated order must appear exactly once")
 
     # -- D-M1: crid guard evicted after 256 retained orders --------

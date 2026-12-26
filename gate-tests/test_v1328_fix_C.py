@@ -344,7 +344,7 @@ class M8GhostAccept(World):
         self.assertIsNotNone(order1)
         for i in range(256):
             f = copy.deepcopy(order1)
-            f["client_request_id"] = "c9-m8-fill-%03d" % i
+            f["client_request_id"] = "c9-m8-fill-%d" % i  # candidate12 P14: canonical crid (2026-12-26)
             self.restaurant.orders_received.append(f)
             self.restaurant._orders_customer.append(
                 self.customer.key.pub_b64)
@@ -517,9 +517,9 @@ class M8GhostAccept(World):
             self.assertEqual(done["state"], "ACCEPTED", done)
             return rec
 
-        target_rec = flow(customer, "c9-m8-live-000")
+        target_rec = flow(customer, "c9-m8-live-0")
         for i in range(1, 129):
-            flow(customer, "c9-m8-live-%03d" % i)
+            flow(customer, "c9-m8-live-%d" % i)
         cust2 = Phone("customer-2", "customer",
                       outbox_path=os.path.join(self.tmp.name,
                                                "outbox2.jsonl"),
@@ -527,11 +527,11 @@ class M8GhostAccept(World):
                                               "customer2.json"))
         self.extra.append(cust2)
         for i in range(128):
-            flow(cust2, "c9-m8-live-b%03d" % i)
+            flow(cust2, "c9-m8-live-b%d" % i)
         self.assertEqual(len(restaurant.orders_received), 256)
         crids = [o.get("client_request_id") for o in
                  restaurant.orders_received]
-        self.assertNotIn("c9-m8-live-000", crids)
+        self.assertNotIn("c9-m8-live-0", crids)
         r = customer.propagate(copy.deepcopy(target_rec),
                                retries=1, backoff=0.05)
         self.assertEqual(r.get("state"), "ACCEPTED", r)
@@ -539,10 +539,10 @@ class M8GhostAccept(World):
                   restaurant.orders_received]
         print("\n[M8-live orders=%d first_back=%s copies=%d]"
               % (len(restaurant.orders_received),
-                 "c9-m8-live-000" in crids2,
-                 crids2.count("c9-m8-live-000")), flush=True)
-        self.assertIn("c9-m8-live-000", crids2)
-        self.assertEqual(crids2.count("c9-m8-live-000"), 1)
+                 "c9-m8-live-0" in crids2,
+                 crids2.count("c9-m8-live-0")), flush=True)
+        self.assertIn("c9-m8-live-0", crids2)
+        self.assertEqual(crids2.count("c9-m8-live-0"), 1)
         self.assertEqual(len(restaurant.orders_received), 256)
 
 

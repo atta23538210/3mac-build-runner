@@ -1789,8 +1789,17 @@ def verify(pub_b64, data: bytes, sig_b64) -> bool:
             # stateful encode()/__bytes__() must not poison the cache,
             # and length prefixes make the cache key unambiguous
             # (no boundary-shift collisions between pub/data/sig).
+            # candidate12-r3 (attack P19): size-gate BEFORE the
+            # cache-key hash -- oversize data (or absurd pub/sig
+            # spellings) must refuse by size alone, never pay a
+            # SHA-256 over the whole input first.  Oversize input
+            # skips the cache entirely and falls through to
+            # _verify_uncached, which refuses it by the same
+            # MAX_MSG gate; the timing floor below still applies.
             if type(pub_b64) is str and type(sig_b64) is str \
-                    and type(data) in (bytes, bytearray):
+                    and type(data) in (bytes, bytearray) \
+                    and len(data) <= MAX_MSG \
+                    and len(pub_b64) <= 1024 and len(sig_b64) <= 1024:
                 data = bytes(data)
                 cache_key = hashlib.sha256(
                     len(pub_b64).to_bytes(4, "big") + pub_b64.encode()
@@ -2530,8 +2539,22 @@ def _region_key(v):
                    ("\u0111", "d"), ("\u00f0", "d"),
                    ("\u00fe", "th")):
         key = key.replace(_a, _b)
+    # candidate12-r2 (attack P13): the article strip had
+    # no keep-list, so distinct regions whose word itself
+    # starts with the article letters merged into one
+    # discovery key (\u0627\u0644\u0645\u0627\u0633/\u0645\u0627\u0633,
+    # \u0627\u0644\u0648\u0627\u0646/\u0648\u0627\u0646,
+    # \u0627\u0644\u0628\u0648\u0645/\u0628\u0648\u0645) -- the item-name
+    # key already keeps the first two distinct (L07); the
+    # region key now keeps all three.  \u0627\u0644\u0634\u0631\u0642
+    # still folds to \u0634\u0631\u0642 in the key (the bare
+    # compass word itself stays refused by _region_ok).
+    _al_keep = {"\u0627\u0644\u0645\u0627\u0633",
+                "\u0627\u0644\u0648\u0627\u0646",
+                "\u0627\u0644\u0628\u0648\u0645"}
     words = [w[2:] if len(w) >= 5
-             and w.startswith("\u0627\u0644") else w
+             and w.startswith("\u0627\u0644")
+             and w not in _al_keep else w
              for w in key.split()]
     return " ".join(words)
 
@@ -2551,6 +2574,37 @@ def _canonical_text_ok(v):
         and v == _orthography_fold(v) \
         and not any(unicodedata.category(ch)[0] == "N"
                     and ch not in "0123456789" for ch in v)
+
+
+def _address_ok(v):
+    """candidate12-r2 (attack P11): one canonical fee
+    address.  On top of display/whitespace/orthography
+    canonical form, punctuation spellings
+    (\u0634\u0627\u0631\u0639 \u0627\u0644\u062c\u0645\u0647\u0648\u0631\u064a\u0647\u060c 10), the
+    street abbreviation token \u0634 (for \u0634\u0627\u0631\u0639) and a
+    leading-zero building number (010 for 10) each minted
+    a separately valid fee address for one street.  Only
+    the full canonical spelling is accepted: no
+    punctuation/symbol except a hyphen flanked by
+    alphanumerics (the gate spelling secret-address-xyz),
+    no standalone \u0634 token, and no digit run with a
+    leading zero (a lone 0 and runs like 10/100/60km
+    stay valid)."""
+    if not (_is_str(v, 1, 512) and _display_text_ok(v)
+            and _canonical_ws_ok(v)
+            and _canonical_text_ok(v)):
+        return False
+    if "\u0634" in v.split():
+        return False
+    if re.search(r"(?<!\d)0\d", v):
+        return False
+    for _i, ch in enumerate(v):
+        if unicodedata.category(ch)[0] in "PS":
+            if ch != "-" or _i == 0 or _i + 1 >= len(v) \
+                    or not v[_i - 1].isalnum() \
+                    or not v[_i + 1].isalnum():
+                return False
+    return True
 
 
 def _region_ok(v):
@@ -2588,6 +2642,21 @@ def _region_ok(v):
     if v in ("\u0634\u0631\u0642", "\u063a\u0631\u0628",
              "\u0634\u0645\u0627\u0644", "\u062c\u0646\u0648\u0628",
              "\u0648\u0633\u0637"):
+        return False
+    # candidate12-r2 (attack P12): transliteration aliases
+    # of the two product regions minted six accepted
+    # discovery keys for two regions.  One canonical
+    # spelling per region only: beni-suef (the established
+    # gate/product spelling, hyphen flanked by ASCII
+    # alphanumerics above) and \u0627\u0644\u0634\u0631\u0642.  The
+    # Arabic alias \u0628\u0646\u064a \u0633\u0648\u064a\u0641, the space
+    # spelling beni suef, and alsharq/elsharq (spaced and
+    # hyphenated too) are refused, so one region cannot
+    # split discovery under a second script/spelling.
+    if v in ("\u0628\u0646\u064a \u0633\u0648\u064a\u0641",
+             "beni suef", "alsharq", "elsharq",
+             "al-sharq", "el-sharq",
+             "al sharq", "el sharq"):
         return False
     for _i, ch in enumerate(v):
         if unicodedata.category(ch)[0] in "PS":
@@ -2763,6 +2832,16 @@ def _advertised_host(bind_host):
     return host if host else "127.0.0.1"
 
 
+def _canon_zone(zone):
+    """candidate12-r3 (attack P18): a numeric zone id is an
+    interface index -- %01 and %1 are the same interface, so the
+    canonical spelling drops leading zeros.  Named zones (eth0)
+    are case-sensitive interface names and pass through."""
+    if zone.isascii() and zone.isdigit():
+        return str(int(zone))
+    return zone
+
+
 def _normalize_paired_addrs(paired_addrs):
     """Explicitly paired local peers: an iterable of [host, port]
     pairs (or plain host strings). Returns a frozenset of host
@@ -2771,13 +2850,31 @@ def _normalize_paired_addrs(paired_addrs):
     address stays refused."""
     if paired_addrs is None:
         return frozenset()
+    # candidate12-r3 (attack P18): the container shape is part of
+    # the contract -- a dict silently paired its keys and a bare
+    # string would pair its characters; both are operator error,
+    # reported as the documented ValueError, never silently
+    # reinterpreted.  A non-iterable likewise.
+    if isinstance(paired_addrs, (dict, str, bytes, bytearray)):
+        raise ValueError("bad paired_addrs")
+    try:
+        entries = list(paired_addrs)
+    except TypeError:
+        raise ValueError("bad paired_addrs")
     hosts = set()
-    for entry in paired_addrs:
+    for entry in entries:
         # candidate11-r1 (attack N17): shape-check the entry
         # before indexing -- an empty entry escaped as
         # IndexError, not the documented ValueError.
+        # candidate12-r3 (attack P18): an entry is a plain host
+        # string or a [host] / [host, port] pair -- extra
+        # elements (and a non-port second element) are refused,
+        # not silently dropped.
         if isinstance(entry, (list, tuple)):
-            if len(entry) == 0:
+            if len(entry) not in (1, 2):
+                raise ValueError("bad paired_addrs")
+            if len(entry) == 2 and (type(entry[1]) is not int
+                                    or not 1 <= entry[1] <= 65535):
                 raise ValueError("bad paired_addrs")
             host = entry[0]
         else:
@@ -2791,6 +2888,14 @@ def _normalize_paired_addrs(paired_addrs):
                         _base).is_link_local:
                 raise ValueError("bad paired_addrs zone")
         _ip = ipaddress.ip_address(host)  # raises unless literal
+        if "%" in host:
+            # candidate12-r3 (attack P18): store the canonical
+            # numeric zone, so pairing fe80::1%01 also pairs the
+            # same interface spelled fe80::1%1 (and vice versa
+            # via _valid_addr canonicalizing its side too).
+            hosts.add("%s%%%s" % (ipaddress.ip_address(_base),
+                                  _canon_zone(_zone)))
+            continue
         # candidate7 (attack A17): paired identity is the IP,
         # not its spelling -- expanded/mapped/uppercase forms
         # of one host pair that host.
@@ -2856,8 +2961,21 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
             return False
         if not _ip.is_link_local:
             return False
-        return "%s%%%s" % (_ip, _zone) in {
-            str(h) for h in paired_hosts}
+        # candidate12-r3 (attack P18): canonicalize the numeric
+        # zone on BOTH sides -- %01 paired must match %1 asked
+        # and the reverse, even if paired_hosts was handed in
+        # raw instead of through _normalize_paired_addrs.
+        def _paired_zone_key(h):
+            if type(h) is str and "%" in h:
+                _hb, _, _hz = h.partition("%")
+                try:
+                    return "%s%%%s" % (ipaddress.ip_address(_hb),
+                                       _canon_zone(_hz))
+                except ValueError:
+                    return h
+            return str(h)
+        return "%s%%%s" % (_ip, _canon_zone(_zone)) in {
+            _paired_zone_key(h) for h in paired_hosts}
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -2972,6 +3090,61 @@ _JSON_NON_STRUCTURAL = bytes(
     _b for _b in range(256) if _b not in b"{}[],:")
 _JSON_TOKEN_RE = re.compile(
     rb'"(?:[^"\\]++|\\.)*+"|[{}\[\],:]')
+# candidate12-r3 (attack P20): one translate both filters to
+# structural bytes and folds ,/: to "," and {/[ to "{", so a
+# single count() yields separators and len()-that yields opens.
+_JSON_STRUCT_TABLE = bytes(
+    44 if _b in b",:" else 123 if _b in b"{[" else _b
+    for _b in range(256))
+_JSON_STRUCT_DELETE = bytes(
+    _b for _b in range(256) if _b not in b",:{}[]")
+_JSON_STRING_RE = re.compile(rb'"[^"\\]*+(?:\\.[^"\\]*+)*+"')
+
+
+def _json_outside_strings(raw):
+    """Exact text outside JSON strings, at C speed, or None when
+    escaped quotes are too numerous for this path (caller falls
+    back to _JSON_STRING_RE stripping).  Splitting on '"' gives
+    segments that alternate outside/inside -- except at an
+    escaped quote (odd backslash run, inside a string), where
+    the alternation flips.  Those flip boundaries are located
+    with bytes.find (C search), never a regex scan, and the
+    outside segments are then reassembled by list slicing.
+    Exact for valid JSON; for invalid JSON the result only
+    feeds the node/depth caps and json.loads still refuses."""
+    parts = raw.split(b'"')
+    flips = []
+    if b"\\" in raw:
+        start = prev = qbefore = ncand = 0
+        while True:
+            at = raw.find(b'\\"', start)
+            if at < 0:
+                break
+            ncand += 1
+            if ncand > 4096:
+                return None
+            start = at + 2
+            run, j = 1, at - 1
+            while j >= 0 and raw[j] == 92:      # backslash run
+                run += 1
+                j -= 1
+            if run % 2 == 0:
+                continue                        # delimiter quote
+            pos = at + 1
+            qbefore += raw.count(b'"', prev, pos)
+            prev = pos
+            boundary = qbefore + 1
+            naive_inside = (boundary - 1) % 2 == 1
+            if naive_inside ^ (len(flips) % 2 == 1):
+                flips.append(boundary)          # escaped quote
+    if not flips:
+        return b"".join(parts[::2])
+    out = []
+    bounds = [0] + flips + [len(parts)]
+    for k in range(len(bounds) - 1):
+        lo, hi = bounds[k], bounds[k + 1]
+        out.extend(parts[lo + ((k % 2 - lo) % 2):hi:2])
+    return b"".join(out)
 
 
 def _strict_json(raw: bytes):
@@ -2980,34 +3153,53 @@ def _strict_json(raw: bytes):
     # escaping boundary handlers and killing the connection thread.
     if type(raw) not in (bytes, bytearray) or len(raw) > MAX_STATE_BYTES:
         raise ValueError("bad json input")
-    if True:
-        # candidate10 (attack M16): node/token cap in the
-        # pre-scan -- separators (`,`/`:` outside strings)
-        # bound element/entry count before json.loads can
-        # amplify 1MB of float literals into ~9MB of objects.
-        # Legit protocol/state JSON runs >=~8 bytes/token
-        # (long keys, hashes, padded orders); dense literal
-        # lists run 4.  Floor keeps small documents free.
-        # candidate11-r1 (attack N14): the exact scan is no
-        # longer a Python per-byte loop (a 4MB string
-        # document cost ~20x the parse itself).  One C-speed
-        # translate keeps only structural bytes -- an upper
-        # bound including string contents: opens <= 64 makes
-        # the depth cap unreachable and separators under the
-        # token cap makes exact counting unnecessary, so
-        # ordinary documents skip the scan entirely.  Only a
-        # structurally dense document pays the exact scan,
-        # a C regex over string/structural tokens (duplicate
-        # keys and depth are still caught exactly: dupes by
-        # object_pairs_hook below, depth/tokens here).
-        _token_cap = max(16384, len(raw) // 6)
-        _structural = bytes(raw).translate(
-            None, delete=_JSON_NON_STRUCTURAL)
-        if _structural.count(b"{") + _structural.count(b"[") > 64 \
-                or _structural.count(b",") \
-                + _structural.count(b":") > _token_cap:
+    # candidate10 (attack M16): node/token cap in the pre-scan --
+    # separators (`,`/`:` outside strings) bound element/entry
+    # count before json.loads can amplify 1MB of float literals
+    # into ~9MB of objects.  Legit protocol/state JSON runs
+    # >=~8 bytes/token (long keys, hashes, padded orders); dense
+    # literal lists run 4.  Floor keeps small documents free.
+    # candidate11-r1 (attack N14): no Python per-byte loop.
+    # candidate12-r3 (attack P20): structural bytes INSIDE a
+    # string (a million commas in one value) must not defeat
+    # the fast path either -- counting them as an upper bound
+    # forced the exact regex token scan at ~7-10x the parse.
+    # Now: few-quote documents go straight to the exact
+    # outside-string text (split on quotes, C speed); many-quote
+    # documents first try the structural upper bound (one
+    # translate+count) and only a structurally dense one pays
+    # for exact outside-string extraction (split when quotes
+    # are sparse enough, regex string-stripping when they are
+    # not).  Separators over the cap refuse immediately on an
+    # exact count; opens over 64 still pay the exact token scan
+    # for depth, exactly as before.  Duplicate keys and
+    # non-finite floats are still caught below.
+    _token_cap = max(16384, len(raw) // 6)
+    _raw = bytes(raw)
+    _quotes = _raw.count(b'"')
+    _outside = None
+    if _quotes <= 4096:
+        _outside = _json_outside_strings(_raw)
+        if _outside is None:        # unreachable: candidates
+            _outside = _JSON_STRING_RE.sub(b"", _raw)  # <= quotes
+    if _outside is None and _quotes > 4096:
+        _struct = _raw.translate(_JSON_STRUCT_TABLE,
+                                 delete=_JSON_STRUCT_DELETE)
+        _sep_ub = _struct.count(b",")
+        if _sep_ub > _token_cap or len(_struct) - _sep_ub > 64:
+            if _quotes <= len(_raw) // 10:
+                _outside = _json_outside_strings(_raw)
+            if _outside is None:
+                _outside = _JSON_STRING_RE.sub(b"", _raw)
+    if _outside is not None:
+        _struct = _outside.translate(_JSON_STRUCT_TABLE,
+                                     delete=_JSON_STRUCT_DELETE)
+        _sep = _struct.count(b",")
+        if _sep > _token_cap:
+            raise ValueError("json too many nodes")
+        if len(_struct) - _sep > 64:
             depth = _tokens = 0
-            for _m in _JSON_TOKEN_RE.finditer(bytes(raw)):
+            for _m in _JSON_TOKEN_RE.finditer(_raw):
                 _tok = _m.group()
                 if _tok == b"{" or _tok == b"[":
                     depth += 1
@@ -3040,7 +3232,7 @@ def _strict_json(raw: bytes):
     # parser differential in a function named strict.  Decode UTF-8
     # explicitly (BOM, overlong and invalid sequences all fail here).
     try:
-        text = bytes(raw).decode("utf-8")
+        text = _raw.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("json is not utf-8")
     if text.startswith("\ufeff"):
@@ -13333,8 +13525,15 @@ class Phone:
         # same relative fee cap validation does, so a quote
         # is never signed dead on arrival.
         _fee_cap = max(10 * subtotal, 100000)
+        # candidate12-r2 (attack P15): the cap is combined,
+        # not per fee -- delivery + service together may
+        # not exceed it (100000 + 100000 on a free basket,
+        # offset by a 200000 discount, grossed 400000 of
+        # signed flow on a 0 basket under the per-fee cap).
         if delivery_fee_piasters > _fee_cap \
-                or service_fee_piasters > _fee_cap:
+                or service_fee_piasters > _fee_cap \
+                or delivery_fee_piasters \
+                + service_fee_piasters > _fee_cap:
             raise ValueError("quote fee over relative cap")
         if not _is_int(ttl, 1, QUOTE_MAX_TTL):
             raise ValueError("bad quote ttl")
@@ -13352,10 +13551,7 @@ class Phone:
         # same canonical form validation enforces -- a quote
         # signed for a double/edge/NBSP-space or non-NFC /
         # non-ASCII-digit address was dead on arrival.
-        if not _is_str(address, 1, 512) \
-                or not _display_text_ok(address) \
-                or not _canonical_ws_ok(address) \
-                or not _canonical_text_ok(address):
+        if not _address_ok(address):
             raise ValueError("bad quote address")
         total = subtotal + delivery_fee_piasters \
             + service_fee_piasters - discount_piasters
@@ -16518,6 +16714,25 @@ _NAME_CONFUSABLES = {
     "\u0565": "e", "\u0578": "n", "\u057d": "u",
     "\u057f": "t", "\u0581": "g", "\u04d5": "a",
     "\u0454": "e", "\u0457": "i", "\u0501": "d",
+    # candidate12-r1 (attack P09): Kurdish Arabic-script
+    # letters read as their Arabic counterparts
+    # (\u06d5/\u06c6/\u0695/\u06b5 = \u0647/\u0648/\u0631/\u0644),
+    # and Latin small capitals read as the capitals they
+    # render (\u1d04\u1d00\u1d0b\u1d07 = CAKE).
+    "\u06d5": "\u0647", "\u06c6": "\u0648",
+    "\u0695": "\u0631", "\u06b5": "\u0644",
+    "\u06ce": "\u064a", "\u06c7": "\u0648",
+    "\u06c8": "\u0648", "\u06cb": "\u0648",
+    "\u06d0": "\u064a", "\u06d1": "\u064a",
+    "\u1d00": "A", "\u0299": "B", "\u1d03": "B",
+    "\u1d04": "C", "\u1d05": "D", "\u1d07": "E",
+    "\ua730": "F", "\u0262": "G", "\u029c": "H",
+    "\u026a": "I", "\u1d0a": "J", "\u1d0b": "K",
+    "\u029f": "L", "\u1d0d": "M", "\u0274": "N",
+    "\u1d0f": "O", "\u1d18": "P", "\ua7af": "Q",
+    "\u0280": "R", "\ua731": "S", "\u1d1b": "T",
+    "\u1d1c": "U", "\u1d20": "V", "\u1d21": "W",
+    "\u028f": "Y", "\u1d22": "Z",
 }
 
 
@@ -16549,6 +16764,75 @@ _ITEM_NUM_WORDS = {
     "\u0631\u0628\u0639": Fraction(1, 4),
     "\u062b\u0644\u062b": Fraction(1, 3),
     "\u0633\u062f\u0633": Fraction(1, 6),
+    "\u062b\u0645\u0646": Fraction(1, 8),
+    # candidate12-r1 (attacks P02/P03): Arabic tens,
+    # hundreds and thousands and English number words are
+    # quantities like the 0-10 words above -- \u0639\u0634\u0631\u064a\u0646/
+    # \u0645\u0627\u0626\u0647/\u0627\u0644\u0641 = 20/100/1000, one/two/half =
+    # 1/2/0.5.  Keys are post-fold forms (\u0645\u0627\u0626\u0647 folds
+    # to \u0645\u0627\u0621\u0647, \u0623\u0644\u0641 to \u0627\u0644\u0641).  Egyptian teen
+    # spellings included; \u062d\u062f\u0627\u0634\u0631 = 11.
+    "\u0639\u0634\u0631\u064a\u0646": Fraction(20),
+    "\u0639\u0634\u0631\u0648\u0646": Fraction(20),
+    "\u062b\u0644\u0627\u062b\u064a\u0646": Fraction(30),
+    "\u062b\u0644\u0627\u062b\u0648\u0646": Fraction(30),
+    "\u0627\u0631\u0628\u0639\u064a\u0646": Fraction(40),
+    "\u0627\u0631\u0628\u0639\u0648\u0646": Fraction(40),
+    "\u062e\u0645\u0633\u064a\u0646": Fraction(50),
+    "\u062e\u0645\u0633\u0648\u0646": Fraction(50),
+    "\u0633\u062a\u064a\u0646": Fraction(60),
+    "\u0633\u062a\u0648\u0646": Fraction(60),
+    "\u0633\u0628\u0639\u064a\u0646": Fraction(70),
+    "\u0633\u0628\u0639\u0648\u0646": Fraction(70),
+    "\u062b\u0645\u0627\u0646\u064a\u0646": Fraction(80),
+    "\u062b\u0645\u0627\u0646\u0648\u0646": Fraction(80),
+    "\u062a\u0633\u0639\u064a\u0646": Fraction(90),
+    "\u062a\u0633\u0639\u0648\u0646": Fraction(90),
+    "\u062d\u062f\u0627\u0634\u0631": Fraction(11),
+    "\u0627\u062a\u0646\u0627\u0634\u0631": Fraction(12),
+    "\u062a\u0644\u062a\u0627\u0634\u0631": Fraction(13),
+    "\u0627\u0631\u0628\u0639\u062a\u0627\u0634\u0631": Fraction(14),
+    "\u062e\u0645\u0633\u062a\u0627\u0634\u0631": Fraction(15),
+    "\u0633\u062a\u0627\u0634\u0631": Fraction(16),
+    "\u0633\u0628\u0639\u062a\u0627\u0634\u0631": Fraction(17),
+    "\u062a\u0645\u0646\u062a\u0627\u0634\u0631": Fraction(18),
+    "\u062a\u0633\u0639\u062a\u0627\u0634\u0631": Fraction(19),
+    "\u0645\u0627\u0621\u0647": Fraction(100),
+    "\u0645\u064a\u0647": Fraction(100),
+    "\u0645\u0621\u062a\u064a\u0646": Fraction(200),
+    "\u0645\u0627\u0621\u062a\u064a\u0646": Fraction(200),
+    "\u0645\u064a\u062a\u064a\u0646": Fraction(200),
+    "\u062b\u0644\u0627\u062b\u0645\u0627\u0621\u0647": Fraction(300),
+    "\u0627\u0631\u0628\u0639\u0645\u0627\u0621\u0647": Fraction(400),
+    "\u062e\u0645\u0633\u0645\u0627\u0621\u0647": Fraction(500),
+    "\u0633\u062a\u0645\u0627\u0621\u0647": Fraction(600),
+    "\u0633\u0628\u0639\u0645\u0627\u0621\u0647": Fraction(700),
+    "\u062b\u0645\u0627\u0646\u0645\u0627\u0621\u0647": Fraction(800),
+    "\u062a\u0633\u0639\u0645\u0627\u0621\u0647": Fraction(900),
+    "\u0627\u0644\u0641": Fraction(1000),
+    "\u0627\u0644\u0641\u064a\u0646": Fraction(2000),
+    "\u0627\u0644\u0627\u0641": Fraction(1000),
+    "\u0645\u0644\u064a\u0648\u0646": Fraction(1000000),
+    "\u0645\u0644\u064a\u0648\u0646\u064a\u0646": Fraction(2000000),
+    "\u0645\u0644\u064a\u0627\u0631": Fraction(1000000000),
+    "zero": Fraction(0), "one": Fraction(1),
+    "two": Fraction(2), "three": Fraction(3),
+    "four": Fraction(4), "five": Fraction(5),
+    "six": Fraction(6), "seven": Fraction(7),
+    "eight": Fraction(8), "nine": Fraction(9),
+    "ten": Fraction(10), "eleven": Fraction(11),
+    "twelve": Fraction(12), "thirteen": Fraction(13),
+    "fourteen": Fraction(14), "fifteen": Fraction(15),
+    "sixteen": Fraction(16), "seventeen": Fraction(17),
+    "eighteen": Fraction(18), "nineteen": Fraction(19),
+    "twenty": Fraction(20), "thirty": Fraction(30),
+    "forty": Fraction(40), "fifty": Fraction(50),
+    "sixty": Fraction(60), "seventy": Fraction(70),
+    "eighty": Fraction(80), "ninety": Fraction(90),
+    "hundred": Fraction(100), "thousand": Fraction(1000),
+    "million": Fraction(1000000),
+    "billion": Fraction(1000000000),
+    "half": Fraction(1, 2), "quarter": Fraction(1, 4),
 }
 _ITEM_UNITS = {}
 for _aliases, _factor, _base in (
@@ -16582,6 +16866,107 @@ for _aliases, _factor, _base in (
          Fraction(1), "\u0642\u0637\u0639\u0647")):
     for _alias in _aliases:
         _ITEM_UNITS[_alias] = (_factor, _base)
+
+# candidate12-r1 (attacks P01/P02/P04/P05/P06): count words
+# (\u062f\u0633\u062a\u0647 = 12 \u0642\u0637\u0639\u0647, \u0632\u0648\u062c = 2), English unit
+# spellings (kilo), imperial/traditional units with exact
+# conversions (16 \u0627\u0648\u0646\u0635\u0647 = 1 \u0631\u0637\u0644, 12 \u0628\u0648\u0635\u0647 =
+# 1 \u0642\u062f\u0645 = 30.48 \u0633\u0645, 1 \u0628\u0648\u0635\u0647 = 2.54 \u0633\u0645) and
+# broken plurals fold into the same base units.  The
+# regular plural (\u0644\u062a\u0631\u0627\u062a/\u0643\u064a\u0644\u0648\u0627\u062a/\u062c\u0631\u0627\u0645\u0627\u062a)
+# and dual (\u0644\u062a\u0631\u064a\u0646/\u0643\u064a\u0644\u0648\u064a\u0646/\u0642\u0637\u0639\u062a\u064a\u0646 = 2 of
+# the unit) forms are generated from the Arabic aliases;
+# short abbreviations and aliases whose \u0627\u062a form is a
+# different everyday word (\u0632\u0648\u062c\u0627\u062a, \u0642\u062f\u0645\u0627\u062a) are
+# excluded from plural generation.
+for _aliases, _factor, _base in (
+        (("\u062f\u0633\u062a\u0647", "dozen"),
+         Fraction(12), "\u0642\u0637\u0639\u0647"),
+        (("\u0632\u0648\u062c", "\u062c\u0648\u0632", "pair"),
+         Fraction(2), "\u0642\u0637\u0639\u0647"),
+        (("kilo", "kilos", "kilogram", "kilograms",
+          "kilogramme", "kilogrammes"),
+         Fraction(1000), "\u062c\u0645"),
+        (("gramme", "grammes"), Fraction(1), "\u062c\u0645"),
+        (("milliliter", "milliliters", "millilitre",
+          "millilitres"), Fraction(1), "\u0645\u0644"),
+        (("centiliter", "centiliters", "centilitre",
+          "centilitres"), Fraction(10), "\u0645\u0644"),
+        (("meter", "meters", "metre", "metres",
+          "\u0627\u0645\u062a\u0627\u0631"), Fraction(100), "\u0633\u0645"),
+        (("centimeter", "centimeters", "centimetre",
+          "centimetres", "\u0633\u0646\u062a\u064a\u0645\u062a\u0631"),
+         Fraction(1), "\u0633\u0645"),
+        (("millimeter", "millimeters", "millimetre",
+          "millimetres"), Fraction(1, 10), "\u0633\u0645"),
+        (("kilometer", "kilometers", "kilometre",
+          "kilometres"), Fraction(100000), "\u0633\u0645"),
+        (("\u0627\u0637\u0646\u0627\u0646", "tons", "tonnes"),
+         Fraction(1000000), "\u062c\u0645"),
+        (("\u062c\u0646\u064a\u0647\u0627\u062a",),
+         Fraction(1), "\u062c\u0646\u064a\u0647"),
+        (("\u062c\u0646\u064a\u0647\u064a\u0646", "\u062c\u0646\u064a\u0647\u0627\u0646"),
+         Fraction(2), "\u062c\u0646\u064a\u0647"),
+        (("\u0642\u0637\u0639",), Fraction(1), "\u0642\u0637\u0639\u0647"),
+        (("\u0627\u0648\u0646\u0635\u0647", "ounce", "ounces", "oz"),
+         Fraction(28349523125, 1000000000), "\u062c\u0645"),
+        (("\u0631\u0637\u0644", "\u0627\u0631\u0637\u0627\u0644", "pound",
+          "pounds", "lb", "lbs"),
+         Fraction(45359237, 100000), "\u062c\u0645"),
+        (("\u0628\u0648\u0635\u0647", "inch", "inches"),
+         Fraction(254, 100), "\u0633\u0645"),
+        (("\u0642\u062f\u0645", "\u0627\u0642\u062f\u0627\u0645", "foot",
+          "feet", "ft"), Fraction(3048, 100), "\u0633\u0645"),
+        (("\u064a\u0627\u0631\u062f\u0647", "yard", "yards", "yd"),
+         Fraction(9144, 100), "\u0633\u0645"),
+        (("\u0645\u064a\u0644", "\u0627\u0645\u064a\u0627\u0644", "mile",
+          "miles"), Fraction(1609344, 10), "\u0633\u0645")):
+    for _alias in _aliases:
+        _ITEM_UNITS[_alias] = (_factor, _base)
+_ITEM_PLURAL_SKIP = {"\u0632\u0648\u062c", "\u062c\u0648\u0632",
+                     "\u0642\u062f\u0645", "\u0645\u064a\u0644",
+                     "\u0643\u062c\u0645", "\u062c\u0646\u064a\u0647"}
+_ITEM_DUAL_SKIP = {"\u0643\u062c\u0645", "\u062c\u0646\u064a\u0647"}
+for _alias, (_factor, _base) in list(_ITEM_UNITS.items()):
+    if len(_alias) < 3 or not all(
+            "\u0600" <= _ch <= "\u06ff" for _ch in _alias):
+        continue
+    if _alias not in _ITEM_PLURAL_SKIP:
+        _plural = (_alias[:-1] + "\u0627\u062a"
+                   if _alias.endswith("\u0647")
+                   else _alias + "\u0627\u062a")
+        _ITEM_UNITS.setdefault(_plural, (_factor, _base))
+    if _alias not in _ITEM_DUAL_SKIP:
+        _duals = ((_alias[:-1] + "\u062a\u064a\u0646",
+                   _alias[:-1] + "\u062a\u0627\u0646")
+                  if _alias.endswith("\u0647")
+                  else (_alias + "\u064a\u0646",
+                        _alias + "\u0627\u0646"))
+        for _dual in _duals:
+            _ITEM_UNITS.setdefault(
+                _dual, (_factor * 2, _base))
+
+# candidate12-r1 (attacks P03/P07): multiplier words after a
+# number (\u062b\u0644\u0627\u062b\u0647 \u0645\u0627\u0621\u0647, \u0645\u0627\u0621\u0647 \u0627\u0644\u0641, two
+# thousand) and fraction-plural words after a number
+# (\u062b\u0644\u0627\u062b\u0647 \u0627\u0631\u0628\u0627\u0639 = 3/4, three quarters).
+_ITEM_MULTIPLIERS = {
+    "\u0645\u0627\u0621\u0647": 100, "\u0645\u064a\u0647": 100,
+    "\u0627\u0644\u0641": 1000, "\u0627\u0644\u0627\u0641": 1000,
+    "\u0645\u0644\u064a\u0648\u0646": 1000000,
+    "\u0645\u0644\u064a\u0627\u0631": 1000000000,
+    "hundred": 100, "thousand": 1000,
+    "million": 1000000, "billion": 1000000000,
+}
+_ITEM_FRACTION_PLURALS = {
+    "\u0627\u0646\u0635\u0627\u0641": 2, "\u0627\u062b\u0644\u0627\u062b": 3,
+    "\u0627\u0631\u0628\u0627\u0639": 4, "\u0627\u062e\u0645\u0627\u0633": 5,
+    "\u0627\u0633\u062f\u0627\u0633": 6, "\u0627\u0633\u0628\u0627\u0639": 7,
+    "\u0627\u062b\u0645\u0627\u0646": 8, "\u0627\u062a\u0633\u0627\u0639": 9,
+    "\u0627\u0639\u0634\u0627\u0631": 10,
+    "halves": 2, "thirds": 3, "quarters": 4,
+    "eighths": 8,
+}
 
 
 def _item_name_key(name):
@@ -16633,6 +17018,18 @@ def _item_name_key(name):
     # 1.000مل / ١٬٠٠٠مل == 1000مل).
     key = re.sub(r"(\d)[,.\u066c](\d{3})(?!\d)", r"\1\2", key)
     key = re.sub(r"(\d)[,.\u066c](\d{3})(?!\d)", r"\1\2", key)
+    # candidate12-r1 (attack P08): apostrophe thousand
+    # grouping (1'000 == 1000); space grouping is folded
+    # in the quantity loop below.
+    key = re.sub(r"(\d)['\u2019](\d{3})(?!\d)", r"\1\2", key)
+    key = re.sub(r"(\d)['\u2019](\d{3})(?!\d)", r"\1\2", key)
+    # candidate12-r1 (attack P09): Greek final sigma is
+    # the same letter as medial sigma inside a Greek word
+    # (\u03c4\u03ad\u03bb\u03bf\u03c2 == \u03c4\u03ad\u03bb\u03bf\u03c3); a standalone
+    # \u03c2 keeps its Latin-lookalike fold to c below.
+    key = re.sub(
+        r"(?<=[\u0370-\u03ff])\u03c2|\u03c2(?=[\u0370-\u03ff])",
+        "\u03c3", key)
     # candidate10 (attack M04): protect decimal point /
     # Arabic decimal separator and fraction slash between
     # digits from the punctuation-separator fold below, so
@@ -16684,7 +17081,20 @@ def _item_name_key(name):
     # itself (الماس/الوان) is not the article -- keep those
     # distinct from ماس/وان.
     _al_keep = {"\u0627\u0644\u0645\u0627\u0633",
-                "\u0627\u0644\u0648\u0627\u0646"}
+                "\u0627\u0644\u0648\u0627\u0646",
+                # candidate12-r1: quantity/unit words whose
+                # first two letters are not the article
+                # (\u0627\u0644\u0641\u064a\u0646 = 2000, \u0627\u0631\u0628\u0627\u0639 quarters,
+                # \u0627\u0642\u062f\u0627\u0645 feet) must survive the strip
+                # below to reach the quantity loop.
+                "\u0627\u0644\u0641\u064a\u0646", "\u0627\u0646\u0635\u0627\u0641",
+                "\u0627\u062b\u0644\u0627\u062b", "\u0627\u0631\u0628\u0627\u0639",
+                "\u0627\u062e\u0645\u0627\u0633", "\u0627\u0633\u062f\u0627\u0633",
+                "\u0627\u0633\u0628\u0627\u0639", "\u0627\u062b\u0645\u0627\u0646",
+                "\u0627\u062a\u0633\u0627\u0639", "\u0627\u0639\u0634\u0627\u0631",
+                "\u0627\u0642\u062f\u0627\u0645", "\u0627\u0645\u062a\u0627\u0631",
+                "\u0627\u0631\u0637\u0627\u0644", "\u0627\u0637\u0646\u0627\u0646",
+                "\u0627\u0632\u0648\u0627\u062c", "\u0627\u0645\u064a\u0627\u0644"}
     words = [w[2:] if len(w) >= 5
              and w.startswith("\u0627\u0644")
              and w not in _al_keep else w for w in words]
@@ -16711,6 +17121,10 @@ def _item_name_key(name):
     # float rounding in the comparison key.
     def _qty(token):
         try:
+            # candidate12-r1 (attack P08): hex quantity
+            # (0x3e8 == 1000), bounded length.
+            if re.fullmatch(r"0[xX][0-9a-fA-F]{1,12}", token):
+                return Fraction(int(token, 16))
             if "\x00" in token:
                 _a, _b = token.split("\x00")
                 return Fraction(int(_a), int(_b))
@@ -16719,6 +17133,13 @@ def _item_name_key(name):
             return Fraction(int(token))
         except (ValueError, ZeroDivisionError):
             return None
+
+    def _word_qty(token):
+        # number/fraction word or digit fraction token
+        _v = _ITEM_NUM_WORDS.get(token.lower())
+        if _v is None and re.fullmatch(r"\d+\x00\d+", token):
+            _v = _qty(token)
+        return _v
 
     def _sci_qty(token):
         # candidate11-r1 (attack N03): scientific notation
@@ -16738,39 +17159,151 @@ def _item_name_key(name):
     _i = 0
     while _i < len(words):
         _w = words[_i]
-        _q = _ITEM_NUM_WORDS.get(_w)
-        if _q is None and re.fullmatch(
-                r"\d+(?:\x01\d+)?(?:\x00\d+)?", _w):
+        _q = _ITEM_NUM_WORDS.get(_w.lower())
+        _digit = bool(re.fullmatch(
+            r"\d+(?:\x01\d+)?(?:\x00\d+)?", _w))
+        if _q is None and _digit:
             _q = _qty(_w)
         if _q is None:
             _q = _sci_qty(_w)
-        if _q is not None and _q.denominator == 1 \
-                and _i + 1 < len(words):
-            # candidate11-r1 (attack N01): a mixed number --
-            # integer followed by a fraction token/word
-            # (1\u00bd, 1 1/2, 2\u00bc) is ONE quantity before
-            # the unit applies, not integer + fraction*unit.
-            _nxt = words[_i + 1]
-            _frac = _ITEM_NUM_WORDS.get(_nxt)
-            if _frac is None and re.fullmatch(
-                    r"\d+\x00\d+", _nxt):
-                _frac = _qty(_nxt)
-            if _frac is not None and 0 < _frac < 1:
-                _q = _q + _frac
+        if _q is None and re.fullmatch(
+                r"0[xX][0-9a-fA-F]{1,12}", _w):
+            _q = _qty(_w)
+        if _q is None and _w in ("\u0627\u062d\u062f",
+                                 "\u0627\u062d\u062f\u064a",
+                                 "\u0627\u062b\u0646\u0627",
+                                 "\u0627\u062b\u0646\u064a") \
+                and _i + 1 < len(words) and words[_i + 1] in (
+                    "\u0639\u0634\u0631", "\u0639\u0634\u0631\u0647"):
+            # candidate12-r1: \u0627\u062d\u062f \u0639\u0634\u0631 / \u0627\u062b\u0646\u0627 \u0639\u0634\u0631
+            # = 11 / 12 (the bare stems are not quantities).
+            _q = Fraction(11) if _w.startswith(
+                "\u0627\u062d") else Fraction(12)
+            _i += 1
+        if _q is not None and re.fullmatch(r"\d{1,3}", _w):
+            # candidate12-r1 (attack P08): space thousand
+            # grouping (1 000 == 1000, 1 000 000), only
+            # exact three-digit groups after a short head.
+            while _i + 1 < len(words) and re.fullmatch(
+                    r"\d{3}", words[_i + 1]):
+                _q = _q * 1000 + int(words[_i + 1])
                 _i += 1
         if _q is not None:
-            # quantity + following standalone unit word
+            # Compound quantity words (candidate12-r1,
+            # attacks P02/P03/P07; mixed fractions are
+            # candidate11-r1 N01): multiplier words
+            # (\u062b\u0644\u0627\u062b\u0647 \u0645\u0627\u0621\u0647, two thousand),
+            # fraction plurals (\u062b\u0644\u0627\u062b\u0647 \u0627\u0631\u0628\u0627\u0639
+            # = 3/4), teen \u0639\u0634\u0631, \u0648-compounds
+            # (\u0648\u0627\u062d\u062f \u0648\u0646\u0635\u0641 = 1.5, \u062e\u0645\u0633\u0647
+            # \u0648\u0639\u0634\u0631\u064a\u0646 = 25, \u0639\u0634\u0631\u064a\u0646 \u0648\u062e\u0645\u0633\u0647
+            # = 25), English tens+ones, and a following
+            # fraction token/word (1\u00bd, 1 1/2).
+            while _i + 1 < len(words) \
+                    and _q.denominator == 1:
+                _nxt = words[_i + 1]
+                _lnxt = _nxt.lower()
+                if _q != 0 and _lnxt in _ITEM_MULTIPLIERS:
+                    _q = _q * _ITEM_MULTIPLIERS[_lnxt]
+                    _i += 1
+                    continue
+                if _lnxt in _ITEM_FRACTION_PLURALS:
+                    _q = Fraction(
+                        _q, _ITEM_FRACTION_PLURALS[_lnxt])
+                    _i += 1
+                    continue
+                if _nxt in ("\u0639\u0634\u0631",
+                            "\u0639\u0634\u0631\u0647") \
+                        and 2 <= _q <= 9:
+                    _q = _q + 10
+                    _i += 1
+                    continue
+                if _nxt.startswith("\u0648") \
+                        and len(_nxt) > 1:
+                    _rv = _ITEM_NUM_WORDS.get(
+                        _nxt[1:].lower())
+                    if _rv is not None and (
+                            0 < _rv < 1
+                            or (_rv >= 20 and _rv % 10 == 0
+                                and (1 <= _q <= 9
+                                     or (_q >= 100
+                                         and _q % 100 == 0)))
+                            or (1 <= _rv <= 9 and _q >= 20
+                                and _q % 10 == 0)):
+                        _q = _q + _rv
+                        _i += 1
+                        continue
+                if _lnxt == "and" and _i + 2 < len(words):
+                    _rv = _word_qty(words[_i + 2])
+                    if _rv is not None and 0 < _rv < 1:
+                        _q = _q + _rv
+                        _i += 2
+                        continue
+                _frac = _word_qty(_nxt)
+                if _frac is not None and 0 < _frac < 1:
+                    _q = _q + _frac
+                    _i += 1
+                    continue
+                if _frac is not None and 1 <= _frac <= 9 \
+                        and _q >= 20 and _q % 10 == 0 \
+                        and _lnxt in _ITEM_NUM_WORDS:
+                    _q = _q + _frac
+                    _i += 1
+                    continue
+                break
+            # candidate12-r1 (attack P07): \u0627\u0644\u0627
+            # subtraction before the unit (\u0648\u0627\u062d\u062f
+            # \u0627\u0644\u0627 \u0631\u0628\u0639 \u0643\u064a\u0644\u0648 = 0.75 \u0643\u064a\u0644\u0648).
+            if _i + 2 < len(words) \
+                    and words[_i + 1] == "\u0627\u0644\u0627":
+                _sub = _word_qty(words[_i + 2])
+                if _sub is not None and 0 < _sub \
+                        and (_sub < 1 or _sub < _q):
+                    _q = _q - _sub
+                    _i += 2
+            # quantity + following standalone unit word;
+            # \u0627\u0644\u0627 after the unit subtracts in unit
+            # terms (1 \u0643\u064a\u0644\u0648 \u0627\u0644\u0627 \u0631\u0628\u0639 = 750\u062c\u0645).
             if _i + 1 < len(words) \
                     and words[_i + 1].lower() in _ITEM_UNITS:
-                _factor, _base = _ITEM_UNITS[words[_i + 1].lower()]
+                _factor, _base = _ITEM_UNITS[
+                    words[_i + 1].lower()]
+                _i += 1
+                if _i + 2 < len(words) \
+                        and words[_i + 1] == "\u0627\u0644\u0627":
+                    _sub = _word_qty(words[_i + 2])
+                    if _sub is not None and 0 < _sub \
+                            and (_sub < 1 or _sub < _q):
+                        _q = _q - _sub
+                        _i += 2
                 _out_words.append(str(_q * _factor) + _base)
-                _i += 2
+                _i += 1
             else:
                 _out_words.append(str(_q))
                 _i += 1
             continue
+        if _w.lower() in _ITEM_UNITS \
+                and len(_w) >= 2:
+            # candidate12-r1 (attacks P01/P05/P07): a bare
+            # unit/count word is one of it (\u062f\u0633\u062a\u0647
+            # \u0643\u064a\u0643 = 12 \u0642\u0637\u0639\u0647 \u0643\u064a\u0643, \u0644\u062a\u0631\u064a\u0646
+            # = 2 \u0644\u062a\u0631 by its dual factor, \u0643\u064a\u0644\u0648
+            # \u0627\u0644\u0627 \u0631\u0628\u0639 = 750\u062c\u0645); single-letter
+            # abbreviations stay distinguishing.
+            _q = Fraction(1)
+            _factor, _base = _ITEM_UNITS[_w.lower()]
+            if _i + 2 < len(words) \
+                    and words[_i + 1] == "\u0627\u0644\u0627":
+                _sub = _word_qty(words[_i + 2])
+                if _sub is not None and 0 < _sub < 1:
+                    _q = _q - _sub
+                    _i += 2
+            _out_words.append(str(_q * _factor) + _base)
+            _i += 1
+            continue
         _m = re.fullmatch(
-            r"(\d+(?:\x01\d+)?(?:\x00\d+)?"
+            r"(0[xX][0-9a-fA-F]{1,12}"
+            r"|\d+(?:\x01\d+)?(?:\x00\d+)?"
             r"|\d+(?:\x01\d+)?[eE][+-]?\d+)"
             r"([^\d\x00\x01+#]+)", _w)
         if _m and _m.group(2).lower() in _ITEM_UNITS:
@@ -16778,7 +17311,8 @@ def _item_name_key(name):
             if _q is None:
                 _q = _sci_qty(_m.group(1))
             if _q is not None:
-                _factor, _base = _ITEM_UNITS[_m.group(2).lower()]
+                _factor, _base = _ITEM_UNITS[
+                    _m.group(2).lower()]
                 _out_words.append(str(_q * _factor) + _base)
                 _i += 1
                 continue
@@ -16880,11 +17414,8 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                 or quote.get("items") != order.get("items") \
                 or ("address" in quote and (
                     not _is_str(quote["address"], 1, 512)
-                    or (not allow_legacy and (
-                        not _display_text_ok(quote["address"])
-                        or not _canonical_ws_ok(quote["address"])
-                        or not _canonical_text_ok(
-                            quote["address"])))
+                    or (not allow_legacy
+                        and not _address_ok(quote["address"]))
                     # candidate11-r1 (attack N09): the fee
                     # address binds after orthography folding
                     # (legacy spellings included), so one
@@ -16930,6 +17461,12 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                     quote["delivery_fee_piasters"]
                     > max(10 * subtotal, 100000)
                     or quote["service_fee_piasters"]
+                    > max(10 * subtotal, 100000)
+                    # candidate12-r2 (attack P15):
+                    # combined delivery + service cap,
+                    # same bound as each fee alone.
+                    or quote["delivery_fee_piasters"]
+                    + quote["service_fee_piasters"]
                     > max(10 * subtotal, 100000))) \
                 or quote["total_piasters"] != subtotal \
                 + quote["delivery_fee_piasters"] \
@@ -17027,10 +17564,8 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
         if "address" in order and (
                 not _is_str(order["address"],
                             0 if allow_legacy else 1, 512)
-                or (not allow_legacy and (
-                    not _display_text_ok(order["address"])
-                    or not _canonical_ws_ok(order["address"])
-                    or not _canonical_text_ok(order["address"])))):
+                or (not allow_legacy
+                    and not _address_ok(order["address"]))):
             return False
         # candidate8 (attack K08): crid is an idempotency key;
         # trailing space / uppercase / en-dash spellings must
@@ -17054,7 +17589,17 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
                     or re.fullmatch(
                         r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*",
                         order["client_request_id"])
-                    is None))):
+                    is None
+                    # candidate12-r2 (attack P14): a
+                    # leading-zero digit run (order-01 /
+                    # order-001 for order-1) minted extra
+                    # idempotency keys for one request
+                    # number.  A lone 0 (atk-0) and runs
+                    # like 10/100 stay valid; legacy
+                    # durable orders keep loading.
+                    or re.search(r"(?<!\d)0\d",
+                                 order["client_request_id"])
+                    is not None))):
             return False
         if "customer_pub" in order:
             pub_from_b64(order["customer_pub"])

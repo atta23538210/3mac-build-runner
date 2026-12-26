@@ -115,7 +115,7 @@ class Fix30BTest(unittest.TestCase):
         honest commit is accepted on its FIRST try, and no slow
         slot leaks."""
         flood_recs = [self.flow(self.customer, self.rest_b,
-                                self.peer_bs, "fix30b-flood-%02d" % i)
+                                self.peer_bs, "fix30b-flood-%d" % i)  # candidate12 P14 canonical crid 2026-12-26
                       for i in range(32)]
         honest_rec = self.flow(self.customer2, self.rest_b2,
                                self.peer_bs2, "fix30b-honest")
