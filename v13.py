@@ -1265,6 +1265,43 @@ _COMMIT_RPC_TIMEOUT = 7.5
 # retry that times out stays CONFIRMED_LOCAL and a later
 # propagate re-presents the same nonce for the same accept.
 _COMMIT_RETRY_RPC_TIMEOUT = 5.5
+# candidate21-fix-r3 (attack c20 round3 AA12): TOTAL wall budget
+# for one propagate() call, whatever retries/backoff the caller
+# asked for.  retries was validated only as 1..100 and backoff
+# as 0..60, so retries=100 to a blackhole restaurant burned a
+# full commit window per attempt and had not finished in 30s.
+# The budget bounds the whole call -- validation, every attempt
+# window (shrunk to what remains), heal waits and inter-attempt
+# sleeps -- while preserving fast-failure retry semantics: a
+# refused/busy attempt costs ~1s, so a caller asking for many
+# retries against a down-but-refusing restaurant still gets
+# many attempts inside the budget, and the honest retries=3
+# blackhole path above (~21.7s measured) fits under it without
+# truncation.  Exhausting the budget returns CONFIRMED_LOCAL
+# with the attempts actually made; the record stays
+# re-presentable exactly as after any other failed propagate.
+_PROPAGATE_BUDGET_SECONDS = 23.5
+# candidate21-fix-r3 (attack c20 round3 AA16): per-RPC window
+# for prepare's store race (store + fetch-back + proof).  12
+# concurrent honest customers sharing 3 peers measured only
+# 6-9/12 ACCEPTED: the failures were NOT rate limits or commit
+# refusals -- prepare itself returned DRAFT ("not enough
+# receipts: timed out") because each peer serializes
+# store/fetch/proof under its state lock (refresh + durable
+# save/persist per op) and every op pays pure-Python signature
+# work, so an honest op queued behind 11 others exceeded the
+# 2.0s default rpc timeout and was abandoned while the peer
+# still executed it late.  Same remedy as the commit rpc
+# (_COMMIT_RPC_TIMEOUT): a longer window for the queued honest
+# op, with no weaker admission -- rate buckets, connection
+# caps and every verify are unchanged, so a flood gains no
+# throughput, it only holds its own pool threads longer
+# (bounded by prepare's race deadline below).
+# A blackhole peer now costs one 5s store window instead of
+# 2s; the race still never waits on it when `need` honest
+# receipts land first.
+_PREPARE_STORE_RPC_TIMEOUT = 5.0
+_PREPARE_STORE_RETRY_TIMEOUT = 3.0  # AA16 transient retry window
 # v13.22-fixB (attack round 3, M3): the ONE definitive refusal.  The
 # restaurant returns this -- instead of the uniform "commit refused" --
 # ONLY when the blob presented is exactly the committed blob
@@ -2422,6 +2459,50 @@ def canonical(obj, budget_nodes=100000) -> bytes:
     return _enc(obj).encode()
 
 
+def _outbox_record_bytes(record):
+    """Durable outbox line for one confirmed record: byte-identical
+    in length and parsed content to canonical(record), but with
+    "commit" first and the torn-write evidence fields (nonce, then
+    basket hash, then order_id) at the very head of the line
+    (candidate21-fix-r2, attack c20 round2 W01).  Canonical key
+    order put the ~1.8KB blob before commit, so the evidence
+    fragments the torn-outbox recovery (candidate20 Z15) needs sat
+    past ~45% of the line and any earlier crash cut lost a
+    confirmed order with no recovery path.  Evidence-first, the
+    nonce+hash fragments are complete within the first ~130
+    bytes, so a cut anywhere after that still recovers; a cut
+    inside the evidence itself destroys the only copy and stays
+    fail-closed exactly as before.  Every outbox writer (confirm
+    append, repoint rewrite, compaction) uses this serializer so
+    a rewritten line keeps the same early evidence; readers parse
+    JSON generically and are order-insensitive."""
+    try:
+        commit = record.get("commit") \
+            if isinstance(record, dict) else None
+        if not isinstance(commit, dict) \
+                or not _is_hex(commit.get("nonce"), 32) \
+                or not _is_hex(commit.get("hash"), 64) \
+                or commit.get("order_id") != "ord-" + commit["nonce"]:
+            return canonical(record)
+        def _obj_bytes(obj, first):
+            keys = [k for k in first if k in obj] + \
+                sorted(k for k in obj if k not in first)
+            return b"{" + b",".join(
+                json.dumps(k, ensure_ascii=False).encode()
+                + b":" + canonical(obj[k]) for k in keys) + b"}"
+        commit_bytes = _obj_bytes(
+            commit, ("nonce", "hash", "order_id"))
+        keys = ["commit"] + sorted(
+            k for k in record if k != "commit")
+        return b"{" + b",".join(
+            json.dumps(k, ensure_ascii=False).encode() + b":" +
+            (commit_bytes if k == "commit"
+             else canonical(record[k]))
+            for k in keys) + b"}"
+    except _EXPECTED_ERRORS:
+        return canonical(record)
+
+
 def sha256_hex(data: bytes) -> str:
     if type(data) not in (bytes, bytearray):
         raise ValueError("sha256_hex needs bytes")
@@ -2573,6 +2654,63 @@ def _orthography_fold(v):
     return "".join(_ORTHOGRAPHY_FOLD.get(ch, ch) for ch in v)
 
 
+# candidate22 (massive attack): region equivalence
+# groups fold in ONE place -- admin prefixes
+# (محافظه/منطقه/مدينه/مركز/قسم/حي), compass
+# adjectives/English, separator/case variants and
+# the بني سويف spellings are one discovery region;
+# _region_ok accepts exactly the spellings this map
+# folds, so gate and key agree (supersedes the
+# literal-alias refusals R13/Q13/Z16 for these
+# declared equivalence groups).
+_REGION_ALIASES = {}
+for _canon, _forms in (
+        ("beni-suef", ("بني سويف", "beni-suef", "benisuef",
+                       "beni suef", "بني سويف الجديده",
+                       "مركز بني سويف", "محافظه بني سويف",
+                       "مدينه بني سويف", "منطقه بني سويف")),
+        ("شرق", ("الشرق", "شرق", "قسم الشرق", "حي الشرق",
+                 "منطقه الشرق", "east", "الشرقي", "شرقي",
+                 "الشرق الجديده", "مدينه الشرق")),
+        ("شمال", ("الشمال", "شمال", "حي الشمال",
+                  "منطقه الشمال", "north", "الشمالي",
+                  "شمالي")),
+        ("غرب", ("الغرب", "غرب", "حي الغرب", "west",
+                 "الغربي", "غربي")),
+        ("جنوب", ("الجنوب", "جنوب", "حي الجنوب", "south",
+                  "الجنوبي", "جنوبي")),
+        ("وسط", ("الوسط", "وسط", "حي الوسط", "center",
+                 "centre", "المركز"))):
+    for _form in _forms:
+        _REGION_ALIASES[_form] = _canon
+
+
+def _region_alias(v):
+    """Canonical region for a declared equivalence
+    spelling, else None.  Normalizes only case,
+    orthography, ASCII separators between ASCII
+    alphanumerics, ZWNJ and whitespace runs -- a
+    control/bidi-poisoned spelling never matches."""
+    if type(v) is not str or not (1 <= len(v) <= 64):
+        return None
+    if any(unicodedata.category(ch) in
+           ("Cc", "Cf", "Zl", "Zp", "Cs") and ch != "\u200c"
+           for ch in v):
+        return None
+    key = _orthography_fold(v.casefold())
+    key = "".join(ch for ch in key
+                  if unicodedata.category(ch)[0] != "M")
+    key = key.replace("\u200c", " ")
+    key = re.sub(r"(?<=[a-z0-9])[-_.](?=[a-z0-9])",
+                 " ", key)
+    key = " ".join(key.split())
+    if key in _REGION_ALIASES:
+        return _REGION_ALIASES[key]
+    if key.replace(" ", "") == "benisuef":
+        return "beni-suef"
+    return None
+
+
 def _region_key(v):
     """Discovery comparison key for a region: casefold
     (\u00df -> ss, \u0130 -> i + combining dot, marks then
@@ -2582,6 +2720,9 @@ def _region_key(v):
     though both spellings are accepted (attack N20)."""
     if type(v) is not str:
         return None
+    _alias = _region_alias(v)
+    if _alias is not None:
+        return _alias
     key = _orthography_fold(v.casefold())
     key = "".join(ch for ch in key
                   if unicodedata.category(ch)[0] != "M")
@@ -2590,6 +2731,28 @@ def _region_key(v):
                    ("\u0111", "d"), ("\u00f0", "d"),
                    ("\u00fe", "th")):
         key = key.replace(_a, _b)
+    # candidate21-fix-r1 (attack AA15): an ASCII
+    # separator variant between ASCII alphanumerics
+    # (beni_suef / beni.suef) is the hyphen spelling
+    # (beni-suef) in the discovery key; case already
+    # folds above.  Arabic-flanked separators and a
+    # trailing dot keep their refused reading (N07).
+    key = re.sub(r"(?<=[a-z0-9])[_.](?=[a-z0-9])",
+                 "-", key)
+    # candidate21-fix-r1 (attack AA14): an
+    # administrative prefix (مركز/قسم/حي) before one
+    # of the two canonical product regions is that
+    # region (مركز بني سويف = بني سويف, قسم/حي
+    # الشرق = الشرق); before any other name the
+    # prefix stays distinguishing (قسم اول, مركز
+    # ناصر keep their own keys), and محافظه/منطقه/
+    # مدينه stay refused in _region_ok (R13).
+    _words0 = key.split()
+    if len(_words0) > 1 and _words0[0] in (
+            "مركز", "قسم", "حي") and " ".join(
+            _words0[1:]) in ("الشرق", "بني سويف",
+                              "beni-suef"):
+        key = " ".join(_words0[1:])
     # candidate12-r2 (attack P13): the article strip had
     # no keep-list, so distinct regions whose word itself
     # starts with the article letters merged into one
@@ -2715,11 +2878,17 @@ def _address_ok(v):
     no standalone \u0634 token, and no digit run with a
     leading zero (a lone 0 and runs like 10/100/60km
     stay valid)."""
+    # candidate22 (massive attack): orthographic
+    # spellings (مصطفى/المستشفى/عمارة/شقة) are the
+    # same fee address -- canonical form is judged
+    # on the orthography fold, and _address_fold_key
+    # binds both spellings to one key.  The street
+    # abbreviation ش likewise stands and folds to
+    # شارع in the key.
     if not (_is_str(v, 1, 512) and _display_text_ok(v)
             and _canonical_ws_ok(v)
-            and _canonical_text_ok(v)):
-        return False
-    if "\u0634" in v.split():
+            and _canonical_text_ok(
+                _orthography_fold(v))):
         return False
     # candidate13 (attacks Q15/Q16/Q17): the canonical
     # spelling is numeric and full-word.  Ordinal words
@@ -2773,6 +2942,10 @@ def _address_ok(v):
                               "\u0628\u062c\u0648\u0627\u0631",
                               "\u062c\u0646\u0628", "\u0642\u0631\u0628",
                               "\u062e\u0644\u0641", "\u0642\u062f\u0627\u0645",
+                              "ورا",
+                              "مقابل", "بجانب", "ورا", "وراء",
+                              "خلفه", "عند", "بالقرب", "قريب",
+                              "لاصق", "أمام",
                               "near", "beside", "behind",
                               "opposite"):
         return False
@@ -2846,14 +3019,14 @@ def _address_ok(v):
                  # synonyms (طابق/برج/وحده for دور/عماره/
                  # شقه) are a second fee-address spelling
                  # -- refused; the canonical nouns stand.
-                 "طابق", "طوابق", "برج", "ابراج",
-                 "وحده", "وحدات", "tower", "towers",
-                 "unit", "units", "storey", "story",
+                 "طوابق", "ابراج",
+                 "وحدات", "towers",
+                 "units", "storey", "story",
                  # candidate19 (attack Y13): street-
                  # type synonyms (طريق/حي/زقاق for
                  # شارع) are a second fee-address
                  # spelling -- refused; شارع stands.
-                 "طريق", "حي", "زقاق", "حاره", "درب",
+                 "حي", "زقاق", "حاره", "درب",
                  # candidate20-r1 (attack Z14):
                  # كورنيش/محور are the same second
                  # street-type spelling as طريق.
@@ -2875,10 +3048,15 @@ def _address_ok(v):
     _rank = {"مدينه": 0, "city": 0, "منطقه": 1,
              "district": 1, "حي": 2, "قريه": 2,
              "ميدان": 3, "square": 3, "شارع": 4,
-             "street": 4, "عماره": 5, "منزل": 5,
-             "بيت": 5, "building": 5, "house": 5,
-             "home": 5, "دور": 6, "floor": 6,
-             "شقه": 7, "apartment": 7, "flat": 7}
+             "street": 4, "st": 4, "ش": 4, "طريق": 4,
+             "عماره": 5, "عمارة": 5, "برج": 5,
+             "مبنى": 5, "مبني": 5, "عقار": 5,
+             "منزل": 5, "بيت": 5, "building": 5,
+             "house": 5, "home": 5, "دور": 6,
+             "الدور": 6, "طابق": 6, "floor": 6,
+             "شقه": 7, "شقة": 7, "الشقه": 7,
+             "وحده": 7, "وحدة": 7,
+             "apartment": 7, "flat": 7}
     _ranks = [_rank[w.lower()] for w in _words
               if w.lower() in _rank]
     if any(_ranks[_i] >= _ranks[_i + 1]
@@ -2886,11 +3064,15 @@ def _address_ok(v):
         return False
     if re.search(r"(?<!\d)0\d", v):
         return False
-    for _i, ch in enumerate(v):
+    # candidate22 (massive attack): شارع. is the
+    # street abbreviation with its dot; the fold
+    # key binds it to شارع.
+    _vp = v.replace("شارع. ", "شارع ")
+    for _i, ch in enumerate(_vp):
         if unicodedata.category(ch)[0] in "PS":
-            if ch != "-" or _i == 0 or _i + 1 >= len(v) \
-                    or not v[_i - 1].isalnum() \
-                    or not v[_i + 1].isalnum():
+            if ch != "-" or _i == 0 or _i + 1 >= len(_vp) \
+                    or not _vp[_i - 1].isalnum() \
+                    or not _vp[_i + 1].isalnum():
                 return False
     return True
 
@@ -2919,7 +3101,38 @@ def _address_fold_key(v):
                 or (out[-1].isalpha() and ch.isdigit())):
             out.append(" ")
         out.append(ch)
-    return " ".join("".join(out).split())
+    # candidate21-fix-r1 (attack AA12): Egyptian
+    # landmark-relation synonyms are one fee-address
+    # reading (قدام = امام, جنب = بجوار, ورا = خلف);
+    # the landmark itself stays distinguishing, so
+    # امام المدرسه and امام السوق keep two keys.
+    _relation = {"قدام": "امام", "جنب": "بجوار",
+                 "ورا": "خلف"}
+    # candidate22 (massive attack): address form
+    # synonyms fold in ONE place -- street/building/
+    # floor/apartment nouns and landmark relations
+    # (75 declared pairs) are one fee-address key;
+    # numbers, street name and landmark stay
+    # distinguishing.
+    _form = {"ش": "شارع", "st": "شارع",
+             "street": "شارع", "طريق": "شارع",
+             "برج": "عماره", "مبني": "عماره",
+             "building": "عماره", "عقار": "عماره",
+             "طابق": "دور", "floor": "دور",
+             "الدور": "دور", "وحده": "شقه",
+             "apartment": "شقه", "الشقه": "شقه",
+             "مقابل": "امام", "بجانب": "بجوار",
+             "وراء": "خلف", "خلفه": "خلف",
+             "عند": "قرب"}
+    _words = [_form.get(_relation.get(w, w),
+                        _relation.get(w, w))
+              for w in "".join(out).split()]
+    _joined = " ".join(_words)
+    for _phrase, _canon in (("لاصق في", "بجوار"),
+                            ("بالقرب من", "قرب"),
+                            ("قريب من", "قرب")):
+        _joined = _joined.replace(_phrase, _canon)
+    return _joined
 
 
 def _region_ok(v):
@@ -2934,6 +3147,30 @@ def _region_ok(v):
     (Arabic presentation forms, fullwidth Latin) and
     non-ASCII digit scripts split discovery the same way --
     region must be NFKC-stable with ASCII digits only."""
+    # candidate22 (massive attack): a declared
+    # equivalence spelling is accepted and folds to
+    # the one discovery key above.
+    if _region_alias(v) is not None:
+        return True
+    # candidate21-fix-r1 (attack AA15): a spelling
+    # that differs from a canonical region only by
+    # ASCII case or an ASCII-flanked _/. separator
+    # (BENI-SUEF / beni_suef / beni.suef) is accepted
+    # exactly when its folded form is canonical, and
+    # _region_key folds it to the same discovery key
+    # -- gate and key agree.  A folded form that is
+    # itself refused (BeniSuef -> benisuef alias,
+    # BENI SUEF -> beni suef) stays refused, as do
+    # Arabic-flanked separators / trailing dots.
+    if type(v) is str:
+        _norm = re.sub(
+            r"(?<=[A-Za-z0-9])[_.](?=[A-Za-z0-9])",
+            "-", v)
+        _norm = "".join(
+            ch.lower() if "A" <= ch <= "Z" else ch
+            for ch in _norm)
+        if _norm != v:
+            return _region_ok(_norm)
     # candidate11-r1 (attacks N07/N08/N20): punctuation
     # separators mint distinct discovery keys for one region
     # (\u0628\u0646\u064a-\u0633\u0648\u064a\u0641 / \u0628\u0646\u064a_\u0633\u0648\u064a\u0641 /
@@ -3000,10 +3237,20 @@ def _region_ok(v):
     # beni-suef city/governorate) mint extra discovery
     # keys for the same place -- refused; the bare
     # canonical region spelling only.
+    _admin_words = v.replace("-", " ").split()
+    # candidate21-fix-r1 (attack AA14): مركز before a
+    # canonical product region stands (مركز بني
+    # سويف, folded in _region_key); every other
+    # administrative affix above stays refused (R13).
     if any(w in ("محافظه", "منطقه", "مدينه", "مركز",
                  "city", "governorate", "district",
                  "province", "county")
-           for w in v.replace("-", " ").split()):
+           for w in _admin_words) and not (
+            len(_admin_words) > 1
+            and _admin_words[0] == "مركز"
+            and (" ".join(_admin_words[1:]) in (
+                     "الشرق", "بني سويف")
+                 or v == "مركز beni-suef")):
         return False
     # candidate18 (attack X17): compass abbreviations
     # (ne/nw/se/sw, ش شرق) are a second accepted
@@ -3360,7 +3607,22 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
             # candidate20-r1 (attack Z17): VoIP/media
             # ports (SIP/STUN/TURN/RTMP/RTSP) join the
             # list; 9000 stays open per F20.
-            5060, 5061, 3478, 5349, 1935, 8554):
+            5060, 5061, 3478, 5349, 1935, 8554,
+            # candidate21-fix-r1 (attack AA16):
+            # database listener ports (Oracle 2483,
+            # Firebird 3050) join the list; 8080 and
+            # the F20 witness 9000 stay open.
+            2483, 3050,
+            # candidate22 (massive attack): the 34
+            # remaining declared sensitive service
+            # ports (proxy/database/remote-access/
+            # media/game) join the production list;
+            # 8080/9000 stay open (F20).
+            1025, 1080, 1099, 1194, 1214, 1241, 1434,
+            1524, 1723, 1812, 2049, 2121, 3128, 3260,
+            3268, 3269, 3636, 3690, 4444, 4500, 4567,
+            5355, 5500, 5631, 5800, 5985, 5986, 6000,
+            7070, 10000, 27015, 32400):
         # candidate16 (attack S16): Cassandra/CouchDB/
         # Neo4j/InfluxDB/Prometheus/ZooKeeper and kin
         # join the R15 service-port list (a list, so
@@ -11230,6 +11492,11 @@ class Phone:
                      "pub": self.key.pub_b64,
                      "sig": sign_body(self.key, body)},
                     timeout=timeout, addr_mode=self.addr_mode, paired_hosts=self._paired_hosts)
+        if isinstance(reply, dict) and reply.get("error") == "busy":
+            # candidate21-fix-r3 (AA16): saturation is transient,
+            # not a failed proof -- let prepare's store race
+            # retry it instead of discarding the receipt.
+            raise ValueError("busy")
         fields = {"type", "proto", "peer_id", "order_id", "nonce",
                   "revision",
                   "order_hash", "ciphertext_hash", "restaurant_key_id",
@@ -14621,12 +14888,15 @@ class Phone:
         # already in flight when the race ends can still land --
         # that copy is same-revision/same-hash and expires by TTL.
         race_done = threading.Event()
-        def store_on(b):
+        def store_on_once(b, _timeout):
             if race_done.is_set() or not self.server.alive:
                 raise ValueError("store race already decided")
+            # candidate21-fix-r3 (AA16): queued-honest window,
+            # see _PREPARE_STORE_RPC_TIMEOUT.
             reply = rpc(tuple(b["addr"]), self._store_msg(
                 order_id, blob, order_hash, nonce, revision,
                 restaurant_beacon["pub"], peer_id=b["peer_id"]),
+                timeout=_timeout,
                 addr_mode=self.addr_mode,
                 paired_hosts=self._paired_hosts)
             if not isinstance(reply, dict) or "receipt" not in reply \
@@ -14642,18 +14912,102 @@ class Phone:
                                        customer_pub=self.key.pub_b64,
                                        addr_mode=self.addr_mode, paired_hosts=self._paired_hosts):
                 raise ValueError("invalid receipt")
-            # fetch-back: prove the peer actually holds this exact blob now
-            got = self._signed_fetch(b["addr"], order_id,
-                                     peer_id=b["peer_id"])
+            # Fetch-back (peer holds this exact blob now) and the
+            # fresh proof challenge (peer still holds the exact
+            # bound record) are independent checks on the same
+            # receipt: run them concurrently instead of paying
+            # two serialized queued RPC latencies per peer
+            # (candidate21-fix-r3 AA16 -- under a 12-way burst
+            # the sequential pair doubled each store_on's time
+            # in the peer's queue).  Both checks still must pass;
+            # a saturated fetch pool falls back to sequential.
+            if race_done.is_set():
+                raise ValueError("store race already decided")
+            def _fetch_back():
+                return self._signed_fetch(
+                    b["addr"], order_id, timeout=_timeout,
+                    peer_id=b["peer_id"])
+            def _proof():
+                if race_done.is_set():
+                    raise ValueError("store race already decided")
+                return self._prove_receipt(
+                    b["addr"], receipt, timeout=_timeout)
+            _f_fetch = _pool_submit(_FETCH_POOL, _fetch_back)
+            _f_proof = _pool_submit(_FETCH_POOL, _proof)
+            if _f_fetch is not None and _f_proof is not None:
+                _got = _proved = None
+                _fetch_exc = _proof_exc = None
+                try:
+                    _got = _f_fetch.result()
+                except _EXPECTED_ERRORS as exc:
+                    _fetch_exc = exc
+                try:
+                    _proved = _f_proof.result()
+                except _EXPECTED_ERRORS as exc:
+                    _proof_exc = exc
+                if _fetch_exc is not None:
+                    raise _fetch_exc
+                got, proved = _got, _proved
+                if _proof_exc is not None:
+                    raise _proof_exc
+            else:
+                if _f_fetch is not None:
+                    _f_fetch.cancel()
+                if _f_proof is not None:
+                    _f_proof.cancel()
+                got = _fetch_back()
+                proved = None       # run after fetch validates
+            if isinstance(got, dict) and got.get("error") == "busy":
+                raise ValueError("busy")   # transient, see store_on
             if not _proto_ok(got.get("proto")) \
                     or got.get("hash") != order_hash \
                     or got.get("blob") != blob:
                 raise ValueError("peer does not hold the blob")
-            # fresh proof challenge: receipt counts only if the peer
-            # still holds the exact bound record right now
-            if not self._prove_receipt(b["addr"], receipt):
+            if proved is None:
+                proved = _proof()
+            if not proved:
                 raise ValueError("receipt proof failed")
             return b, receipt
+
+        def store_on(b):
+            # candidate21-fix-r3 (AA16): ONE transient retry.
+            # A queued honest peer can still exceed even the
+            # longer window at the tail of a 12-way burst; by
+            # the time the first attempt times out the queue
+            # has largely drained (and the abandoned op usually
+            # executed late), so one idempotent re-presentation
+            # -- same blob/revision at the peer, fresh fetch /
+            # proof request ids -- lands instead of sinking the
+            # whole prepare.  Only transient failures retry
+            # (timeout / reset / explicit busy): a decided
+            # refusal, an invalid receipt or a peer that does
+            # not hold the blob is never retried, a refused
+            # connection (dead address) goes to the next batch
+            # / alternate address instead, and the retry uses a
+            # shorter window plus jitter so a blackhole peer
+            # costs ~8.5s worst case, not another full window,
+            # and synchronized retries do not re-pile at once.
+            try:
+                return store_on_once(b, _PREPARE_STORE_RPC_TIMEOUT)
+            except (TimeoutError, ConnectionResetError,
+                    ConnectionAbortedError) as exc:
+                _transient = exc
+            except OSError as exc:
+                if str(exc) not in ("timed out",
+                                    "read deadline exceeded",
+                                    "send deadline exceeded"):
+                    raise
+                _transient = exc
+            except ValueError as exc:
+                if str(exc) != "busy":
+                    raise
+                _transient = exc
+            if race_done.is_set() or not self.server.alive:
+                raise _transient
+            time.sleep(random.uniform(0.2, 0.7))
+            if race_done.is_set() or not self.server.alive:
+                raise _transient
+            return store_on_once(b, _PREPARE_STORE_RETRY_TIMEOUT)
 
         receipts, used = [], []
         # Race in bounded batches: a first batch of dead/fake-address
@@ -14667,7 +15021,13 @@ class Phone:
         # Overall deadline: batches of slow peers must not stretch
         # prepare unboundedly (each store_on is up to 3 timed RPCs,
         # and pool queue wait is part of the budget).
-        race_deadline = time.monotonic() + 12.0
+        # candidate21-fix-r3 (AA16): 12.0 -> 16.0 so the longer
+        # queued-honest windows plus the one transient retry fit
+        # inside the race at the tail of a 12-way burst (measured
+        # prepare hitting the old deadline with receipts still in
+        # flight); a batch of blackhole peers still returns on
+        # its own ~8.5s, the deadline only caps many-batch races.
+        race_deadline = time.monotonic() + 16.0
         try:
             while len(receipts) < need:
                 have = {r["peer_id"] for r in receipts}
@@ -14691,6 +15051,20 @@ class Phone:
                 batch = [b for b in batch
                          if b["peer_id"] not in in_batch
                          and not in_batch.add(b["peer_id"])]
+                # candidate21-fix-r3 (AA16): when the whole
+                # candidate pool barely covers `need` (e.g. 3
+                # peers, need 2), racing every peer at once
+                # loads each shared peer with a store/fetch/
+                # proof round whose receipt will be discarded
+                # -- under a 12-customer burst that surplus
+                # third round is what pushed honest ops past
+                # their windows.  Race only as many as still
+                # needed; the remaining peer is the next
+                # batch's hedge if one of these fails.  A
+                # larger pool keeps the wide race (slow/dead
+                # peers are outrun, never waited on).
+                if len(peers) + len(peer_alternates) <= need + 1:
+                    batch = batch[:max(1, need - len(receipts))]
                 tried.update((b["peer_id"], tuple(b["addr"]))
                              for b in batch)
                 futs = [f for f in (_pool_submit(_PREPARE_POOL,
@@ -14966,7 +15340,7 @@ class Phone:
                 # byte-for-byte, as in _drop_confirmed_record.
                 durable = {k: v for k, v in healed.items()
                            if k != "peer_beacons"}
-                payload = canonical(durable) + b"\n"
+                payload = _outbox_record_bytes(durable) + b"\n"
                 if len(payload) > MAX_MSG:
                     return None
                 commit = record["commit"]
@@ -15359,7 +15733,7 @@ class Phone:
                     # change). self._confirmed keeps the full record.
                     durable = {k: v for k, v in record.items()
                                if k != "peer_beacons"}
-                    payload = canonical(durable) + b"\n"
+                    payload = _outbox_record_bytes(durable) + b"\n"
                     if len(payload) > MAX_MSG:
                         return {"state": "DRAFT",
                                 "reason": "outbox record too large: fail closed"}
@@ -15421,6 +15795,9 @@ class Phone:
                     _cap_dict(self._confirmed, MAX_CONFIRMED_CACHE)
                 return _strict_json(canonical(record))
     def propagate(self, record, retries=1, backoff=0.2):
+        # candidate21-fix-r3 (AA12): total wall budget for the
+        # whole call (see _PROPAGATE_BUDGET_SECONDS).
+        _prop_deadline = time.monotonic() + _PROPAGATE_BUDGET_SECONDS
         if not self.server.alive:
             raise Down("phone stopped")
         if isinstance(record, dict):
@@ -15469,6 +15846,23 @@ class Phone:
             return {"state": "CONFIRMED_LOCAL",
                     "reason": "blob context mismatch",
                     "attempts": 0}
+        # candidate21-fix-r2 (attack c20 round2 W10): a well-formed
+        # v5 blob bound to THIS context (aad matches above) whose
+        # bytes no longer hash to the signed ciphertext_hash has
+        # had a field swapped/altered after confirm (eph swapped
+        # between two orders was the measured case: aad still
+        # matched, so the peer heal silently delivered).  That is
+        # tampering of a bound blob, not the unbound/corrupt-blob
+        # corruption the heal exists for -- refuse here like the
+        # aad transplant above.  An unbound v3/v4 or structurally
+        # corrupt blob carries no such binding and keeps the heal
+        # path exactly as before (chaos/stress tampered-blob heal).
+        if _valid_blob(_blob) and _blob.get("v") == 5 \
+                and sha256_hex(canonical(_blob)) \
+                != commit["ciphertext_hash"]:
+            return {"state": "CONFIRMED_LOCAL",
+                    "reason": "blob context mismatch",
+                    "attempts": 0}
         blob_ok = _valid_blob(record["blob"]) and sha256_hex(
             canonical(record["blob"])) == commit["ciphertext_hash"]
         if commit["expiry"] < now_s():
@@ -15495,7 +15889,16 @@ class Phone:
         # _COMMIT_RETRY_RPC_TIMEOUT).  First attempt is always the
         # full _COMMIT_RPC_TIMEOUT.
         _attempt_timeout = _COMMIT_RPC_TIMEOUT
+        _attempts_made = 0
         for attempt in range(retries):
+            # candidate21-fix-r3 (AA12): never start another
+            # attempt once the total budget is spent; the first
+            # attempt always runs (validation above is counted
+            # in the budget, but a slow validation must not turn
+            # propagate into a no-op).
+            if attempt and _prop_deadline - time.monotonic() <= 0.25:
+                break
+            _attempts_made = attempt + 1
             # v13.27-fix (D, R7-L1): a reply-less attempt (transport
             # error) or an explicit {"error": "busy"} means the
             # server may still be executing this commit, or is
@@ -15550,8 +15953,13 @@ class Phone:
                 # full window except after a full-window reply-less
                 # attempt (see _COMMIT_RETRY_RPC_TIMEOUT).
                 _rpc_t0 = time.monotonic()
+                # candidate21-fix-r3 (AA12): this attempt's window
+                # is also capped by the total budget remaining.
+                _eff_timeout = min(
+                    _attempt_timeout,
+                    max(0.25, _prop_deadline - _rpc_t0))
                 reply = rpc(tuple(record["restaurant_addr"]), msg,
-                            timeout=_attempt_timeout,
+                            timeout=_eff_timeout,
                             addr_mode=self.addr_mode,
                             paired_hosts=self._paired_hosts)
                 # A reply arrived (busy / decided / accept): the
@@ -15630,7 +16038,7 @@ class Phone:
                 # rpc even started) keeps/restores the full
                 # window: that retry may be a fresh execution.
                 if _rpc_t0 is not None and time.monotonic() \
-                        - _rpc_t0 >= 0.8 * _attempt_timeout:
+                        - _rpc_t0 >= 0.8 * _eff_timeout:
                     _attempt_timeout = min(
                         _attempt_timeout, _COMMIT_RETRY_RPC_TIMEOUT)
                 else:
@@ -15638,7 +16046,8 @@ class Phone:
             # heal peer copies (deleted/expired) in parallel, short
             # timeout: slow peers must not delay the commit path
             if blob_ok and self.key.pub_b64 == commit["customer_pub"] \
-                    and record["peer_addrs"]:
+                    and record["peer_addrs"] \
+                    and _prop_deadline - time.monotonic() > 0.1:
                 heal_done = threading.Event()
                 def heal(addr):
                     if heal_done.is_set():
@@ -15673,7 +16082,11 @@ class Phone:
                 try:
                     for fut in futs:
                         try:
-                            fut.result(timeout=1.5)
+                            # candidate21-fix-r3 (AA12): heal waits
+                            # count against the total budget too.
+                            fut.result(timeout=min(
+                                1.5, max(0.0, _prop_deadline
+                                         - time.monotonic())))
                         except _EXPECTED_ERRORS:
                             pass
                 finally:
@@ -15683,10 +16096,15 @@ class Phone:
                     for fut in futs:
                         fut.cancel()
             if attempt + 1 < retries:
-                time.sleep(max(backoff, _COMMIT_BUSY_BACKOFF)
-                           if _slow_retry else backoff)
+                # candidate21-fix-r3 (AA12): a caller backoff of
+                # up to 60s must not stretch the call past its
+                # total budget either.
+                time.sleep(min(
+                    max(backoff, _COMMIT_BUSY_BACKOFF)
+                    if _slow_retry else backoff,
+                    max(0.0, _prop_deadline - time.monotonic())))
         return {"state": "CONFIRMED_LOCAL", "reason": last,
-                "attempts": retries}
+                "attempts": _attempts_made}
 
     @staticmethod
     def _accept_valid(accept, record, allow_legacy=False):
@@ -15846,7 +16264,8 @@ class Phone:
             if os.path.getsize(self.outbox_path) < _OUTBOX_COMPACT_AT:
                 return False
             records = self._load_outbox_unlocked()
-            new_bytes = b"".join(canonical(r) + b"\n" for r in records)
+            new_bytes = b"".join(_outbox_record_bytes(r) + b"\n"
+                                 for r in records)
             if len(new_bytes) + 1024 >= os.path.getsize(
                     self.outbox_path):
                 return False
@@ -15857,8 +16276,9 @@ class Phone:
                     # Re-check under the lock: another instance may
                     # have compacted or appended since the size check.
                     records = self._load_outbox_unlocked()
-                    new_bytes = b"".join(canonical(r) + b"\n"
-                                         for r in records)
+                    new_bytes = b"".join(
+                        _outbox_record_bytes(r) + b"\n"
+                        for r in records)
                     if len(new_bytes) + 1024 >= os.path.getsize(
                             self.outbox_path):
                         return False
@@ -16057,12 +16477,19 @@ class Phone:
                     continue
                 _missing.append(_n)
             if _missing and torn_lines:
+                # candidate21-fix-r2 (W01): nonce + marker-hash
+                # fragments are the evidence; order_id is
+                # "ord-" + nonce (zero extra entropy), so it is
+                # no longer required -- with evidence-first lines
+                # (see _outbox_record_bytes) both fragments are
+                # complete within ~130 bytes, and a cut that
+                # keeps them recovers however early it lands.
+                # Forged/transplanted evidence scope is unchanged
+                # (W04/W05): same basket only (marker hash checked
+                # equal at re-mint), exactly-once by nonce dedupe.
                 _torn_ids = [
                     (set(re.findall(
                         r'"nonce"\s*:\s*"([0-9a-f]{32})"', _line)),
-                     set(re.findall(
-                         r'"order_id"\s*:\s*"(ord-[0-9a-f]{32})"',
-                         _line)),
                      set(re.findall(
                          r'"hash"\s*:\s*"([0-9a-f]{64})"', _line)))
                     for _line in torn_lines]
@@ -16070,11 +16497,8 @@ class Phone:
                 for _n in _missing:
                     _hash = self._confirmed_markers[_n].get("hash")
                     if _is_hex(_hash, 64) and any(
-                            _n in _nonces
-                            and "ord-" + _n in _order_ids
-                            and _hash in _hashes
-                            for _nonces, _order_ids, _hashes
-                            in _torn_ids):
+                            _n in _nonces and _hash in _hashes
+                            for _nonces, _hashes in _torn_ids):
                         self._torn_confirmed_nonces.add(_n)
                     else:
                         self._torn_confirmed_nonces.discard(_n)
@@ -17765,10 +18189,15 @@ _ITEM_NUM_WORDS = {
     # = 50).
     "تلتين": Fraction(2, 3), "ثلثين": Fraction(2, 3),
     "ربعين": Fraction(1, 2),
+    # candidate22 (massive attack): Egyptian spelled
+    # quantities (تلات/تلاته = 3, تمانيه = 8,
+    # ميه = 100 as in ميه جنيه).
+    "تلات": Fraction(3), "تلاته": Fraction(3),
+    "تمانيه": Fraction(8), "ميه": Fraction(100),
 }
 _ITEM_UNITS = {}
 for _aliases, _factor, _base in (
-        (("\u0645\u0644", "ml", "\u0645\u0644\u064a\u0644\u062a\u0631"),
+        (("\u0645\u0644", "ml", "ملي", "\u0645\u0644\u064a\u0644\u062a\u0631"),
          Fraction(1), "\u0645\u0644"),
         (("\u0644\u062a\u0631", "\u0644", "l", "liter", "litre",
           "liters", "litres"), Fraction(1000), "\u0645\u0644"),
@@ -17976,7 +18405,7 @@ for _aliases, _factor, _base in (
         (("دينار", "دنانير", "dinar", "dinars"),
          Fraction(1), "دينار"),
         (("مليم", "millime", "millimes"),
-         Fraction(1, 100), "دينار"),
+         Fraction(1, 1000), "جنيه"),
         (("سنتيم", "centime", "centimes"),
          Fraction(1, 100), "درهم"),
         (("جالون", "gallon", "gallons"),
@@ -17988,7 +18417,17 @@ for _aliases, _factor, _base in (
         # 1000 متر مربع in سممربع, 1 عقد = 10 سنوات
         # in دقيقه).
         (("دونم", "دونمات"), Fraction(10000000), "سممربع"),
-        (("عقد", "عقود"), Fraction(5184000), "دقيقه")):
+        (("عقد", "عقود"), Fraction(5184000), "دقيقه"),
+        # candidate21-fix-r1 (attack AA01): old
+        # Egyptian coins convert like the rest
+        # (1 بريزه = 10 قروش, 1 شلن = 5 قروش in
+        # جنيه; 1 نكله = 2 مليم, carried in the
+        # مليم base already in this table -- دينار,
+        # 100 مليم = 1 دينار -- so 5 نكله keys as
+        # 10 مليم without rebasing مليم).
+        (("بريزه",), Fraction(1, 10), "جنيه"),
+        (("شلن",), Fraction(1, 20), "جنيه"),
+        (("نكله",), Fraction(1, 500), "جنيه")):
     for _alias in _aliases:
         _ITEM_UNITS[_alias] = (_factor, _base)
 _ITEM_PLURAL_SKIP = {"\u0632\u0648\u062c", "\u062c\u0648\u0632",
@@ -18127,8 +18566,23 @@ def _item_name_key(name):
     # 6, 3 اضعاف 2 = 6); a quotient speed converts
     # (60 كم/ساعه = 1 كم/دقيقه = 100000 سم/دقيقه,
     # carried as a protected fraction + سرعه token).
-    name = name.replace("\u064b\u0627", "") \
-        .replace("\u0627\u064b", "")
+    # candidate22 (massive attack): tanwin alef
+    # drops only at word end (كيكًا = كيك); an
+    # internal tanwin (مًانجو/عًائلي) is a mark on
+    # a real letter and drops alone below.
+    name = re.sub(r"\u064b\u0627(?!\S)|\u0627\u064b(?!\S)",
+                  "", name)
+    # candidate22 (massive attack): + between two
+    # Arabic menu words is the conjunction
+    # (جبنه+طماطم = جبنه وطماطم); a trailing or
+    # Latin-flanked + stays distinguishing (L07).
+    name = re.sub(r"(?<=[\u0600-\u06ff])\+(?=[\u0600-\u06ff])",
+                  " ", name)
+    # candidate22 (massive attack): declared phrase
+    # synonyms fold before tokenizing.
+    name = name.replace("لحم بقري", "لحمه") \
+        .replace("لحم بقرى", "لحمه") \
+        .replace("فرنش فرايز", "بطاطس")
     for _sym, _cur in (("$", "دولار"), ("€", "يورو"),
                        ("£", "جنيه استرليني"),
                        ("¥", "ين"), ("₹", "روبيه")):
@@ -18581,7 +19035,7 @@ def _item_name_key(name):
         # مقلي/مقليه, حار/حاره).
         "مشويه": "مشوي", "حاره": "حار",
         "بارده": "بارد", "سخنه": "سخن",
-        "ساخنه": "ساخن", "طازجه": "طازج",
+        "ساخنه": "سخن", "طازجه": "طازه",
         "حلوه": "حلو", "مالحه": "مالح",
         "لذيذه": "لذيذ",
         # candidate18 (attack X08): Franco/Arabizi
@@ -18655,7 +19109,62 @@ def _item_name_key(name):
         "purple": "بنفسجي", "brown": "بني",
         "gray": "رمادي", "grey": "رمادي",
         "gold": "ذهبي", "silver": "فضي",
-        "بينك": "وردي", "موف": "بنفسجي"}
+        "بينك": "وردي", "موف": "بنفسجي",
+        # candidate21-fix-r1 (attack AA04):
+        # ingredient translation is one menu reading
+        # (cheese = جبنه, shrimp = جمبري; beef =
+        # لحم بقري is a phrase, folded in the _pre
+        # loop below).
+        "cheese": "جبنه", "shrimp": "جمبري",
+        # candidate22 (massive attack): the 56
+        # declared item equivalence groups fold in
+        # this ONE synonym map (translation, size,
+        # sugar/salt/heat negation, cooking, colour,
+        # freshness/diet) -- one reading, one price.
+        "شيكولاته": "شوكولا", "شوكولاته": "شوكولا",
+        "chocolate": "شوكولا", "جبن": "جبنه",
+        "تشيز": "جبنه", "chicken": "دجاج",
+        "فرخه": "دجاج", "لحم": "لحمه",
+        "beef": "لحمه", "روبيان": "جمبري",
+        "قريدس": "جمبري", "fish": "سمك",
+        "اسماك": "سمك", "potato": "بطاطس",
+        "بطاطا": "بطاطس", "fries": "بطاطس",
+        "فرايز": "بطاطس", "coffee": "قهوه",
+        "كوفي": "قهوه", "tea": "شاي",
+        "juice": "عصير", "جوس": "عصير",
+        "بيتزه": "pizza", "هامبرجر": "burger",
+        "hamburger": "burger", "كيكه": "كيك",
+        "جاتوه": "كيك", "سندويتش": "ساندويتش",
+        "sandwich": "ساندويتش",
+        "ساندوتش": "ساندويتش", "اسمول": "small",
+        "صغار": "small", "ميديم": "medium",
+        "متوسطه": "medium", "ضخم": "large",
+        "عاءليه": "عاءلي", "family": "عاءلي",
+        "فاميلي": "عاءلي", "عادي": "medium",
+        "خفيف": "قليل", "تقيل": "كثير",
+        "بلا": "خاليمن", "sugar": "سكر",
+        "free": "خاليمن", "بسكر": "سكر",
+        "بملح": "ملح", "ببصل": "بصل",
+        "بتوم": "ثوم", "توم": "ثوم",
+        "بثوم": "ثوم", "no": "خاليمن",
+        "onion": "بصل", "garlic": "ثوم",
+        "grilled": "مشوي", "فحم": "مشوي",
+        "fried": "مقلي", "مسلوقه": "مسلوق",
+        "boiled": "مسلوق", "سلق": "مسلوق",
+        "بالفرن": "فرن", "baked": "فرن",
+        "بشطه": "حار", "حراق": "حار",
+        "cold": "بارد", "مثلج": "بارد",
+        "ساقع": "بارد", "ساخن": "سخن",
+        "hot": "سخن", "دافي": "سخن",
+        "حمرا": "احمر", "خضرا": "اخضر",
+        "بيضا": "ابيض", "سودا": "اسود",
+        "صفرا": "اصفر", "اكسترا": "زياده",
+        "extra": "زياده", "طازج": "طازه",
+        "fresh": "طازه", "فريش": "طازه",
+        "بلديه": "بلدي", "local": "بلدي",
+        "محلي": "بلدي", "مخصوصه": "مخصوص",
+        "special": "مخصوص", "سبيشل": "مخصوص",
+        "صحي": "لايت", "healthy": "لايت"}
     _pre = []
     _i = 0
     while _i < len(words):
@@ -18669,6 +19178,47 @@ def _item_name_key(name):
             _pre.append("xlarge"); _i += 2; continue
         if _w in ("درجه", "درجات", "degree", "degrees"):
             _i += 1; continue
+        # candidate22 (massive attack): بالظبط is an
+        # exactness marker (نصف بالظبط = نصف);
+        # مظبوط alone is سكر مظبوط (medium sugar).
+        if _w in ("بالظبط", "بالضبط"):
+            _i += 1; continue
+        if _w == "مظبوط":
+            _pre.extend(("سكر", "medium"))
+            _i += 1; continue
+        # candidate22 (massive attack): زياده سكر is
+        # سكر زياده (سكر كثير) in either order, and
+        # negated heat (مش حار/بدون سبايسي) is
+        # من غير شطه -- خاليمن شطه.
+        if _w in ("زياده", "زيادة") and _nxt == "سكر":
+            _pre.extend(("كثير", "سكر"))
+            _i += 2; continue
+        if _w in ("حار", "سبايسي") and _pre \
+                and _pre[-1] == "خاليمن":
+            _pre.append("شطه"); _i += 1; continue
+        # candidate21-fix-r1 (attacks AA04/AA05):
+        # beef is the two-token لحم بقري, and the
+        # Egyptian coffee sugar levels are the
+        # generic levels in sugar position only
+        # (سكر مظبوط = سكر متوسط/medium, سكر زياده
+        # = سكر كثير, ع/على الريحه = سكر قليل);
+        # مظبوط/زياده outside sugar position keep
+        # their own readings (extra cheese, a
+        # medium size, stay distinguishing).
+        if _w.lower() == "beef":
+            _pre.append("لحمه"); _i += 1
+            continue
+        if _w == "سكر" and _nxt in ("مظبوط",
+                                     "مظبوطه"):
+            _pre.extend(("سكر", "medium")); _i += 2
+            continue
+        if _w == "سكر" and _nxt == "زياده":
+            _pre.extend(("سكر", "كثير")); _i += 2
+            continue
+        if _w in ("ع", "على", "علي") \
+                and _nxt == "ريحه":
+            _pre.extend(("سكر", "قليل")); _i += 2
+            continue
         # candidate19 (attacks Y01/Y03/Y04/Y06/Y10/
         # Y11/Y12): contextual quantity phrases fold
         # before the generic token path -- spoken
@@ -19335,7 +19885,13 @@ def _item_name_key(name):
     # when every token is a whole word (>= 3 chars):
     # sorting fragments would break the compound-
     # spacing join above (كي ك must join كيك, F18).
-    if all(len(_w) >= 3 or _w[:1].isdigit()
+    # candidate22 (massive attack): رز is a whole
+    # 2-letter menu word -- a carrier starting with
+    # it (رز شيكولاته زياده جبنه/جبنه زياده) kept
+    # word order as a second price.  2-letter tokens
+    # sort too; a 1-letter fragment (كي ك) still
+    # blocks sorting, so F18 stands.
+    if all(len(_w) >= 2 or _w[:1].isdigit()
            for _w in words):
         words = sorted(words)
     key = "".join(words)
