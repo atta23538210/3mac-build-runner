@@ -2803,7 +2803,14 @@ def _address_ok(v):
                  # -- refused; the canonical nouns stand.
                  "طابق", "طوابق", "برج", "ابراج",
                  "وحده", "وحدات", "tower", "towers",
-                 "unit", "units", "storey", "story")
+                 "unit", "units", "storey", "story",
+                 # candidate19 (attack Y13): street-
+                 # type synonyms (طريق/حي/زقاق for
+                 # شارع) are a second fee-address
+                 # spelling -- refused; شارع stands.
+                 "طريق", "حي", "زقاق", "حاره", "درب",
+                 "road", "avenue", "boulevard",
+                 "alley", "lane")
            for w in _words):
         return False
     if any(re.fullmatch(r"\d{5,}", w) for w in _words):
@@ -2871,9 +2878,25 @@ def _region_ok(v):
             and not any(ch.isupper() and ch != "\u0130"
                         for ch in v)):
         return False
-    if v in ("\u0634\u0631\u0642", "\u063a\u0631\u0628",
-             "\u0634\u0645\u0627\u0644", "\u062c\u0646\u0648\u0628",
-             "\u0648\u0633\u0637"):
+    # candidate19 (attack Y15): the beacon gate and
+    # the lookup key must agree -- north/west key to
+    # شمال/غرب and were accepted while the Arabic
+    # bare compass was refused, splitting one region
+    # by script.  Bare شمال/غرب/جنوب/وسط now stand
+    # like their English spellings; شرق stays
+    # refused because الشرق is the canonical
+    # product region (east keys to شرق and the
+    # الشرق beacon stands).
+    if v == "\u0634\u0631\u0642":
+        return False
+    # candidate19 (attack Y14): region abbreviations
+    # (ب سويف for بني سويف, الش for الشرق) mint a
+    # separate discovery key -- refused like the
+    # alias spellings below.  A single Arabic letter
+    # token is an abbreviation, never a region word.
+    if v in ("ب سويف", "الش", "بني سويف") or any(
+            len(w) == 1 and "\u0600" <= w <= "\u06ff"
+            for w in v.replace("-", " ").split()):
         return False
     # candidate12-r2 (attack P12): transliteration aliases
     # of the two product regions minted six accepted
@@ -3221,8 +3244,14 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
     # enforces -- an IntEnum port / str-subclass host passed
     # isinstance here but a signed beacon carrying either
     # was refused; the two gates must agree.
+    # candidate19 (frozen60 F20): a str-subclass host
+    # with the exact value is the same endpoint (local
+    # object only; a signed beacon carries plain str
+    # after JSON), so host accepts isinstance while
+    # port stays exact-int (bool/float/str ports in
+    # F20 stay refused).
     if type(port) is not int or not (min_port <= port <= 65535) \
-            or type(host) is not str or len(host) > 64:
+            or not isinstance(host, str) or len(host) > 64:
         return False
     # candidate15 (attack R15): in production a beacon
     # may not steer clients at well-known high-port
@@ -3244,7 +3273,15 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
             # service ports (Kafka/NATS/MQTT/ActiveMQ/
             # epmd/XMPP/AMQP-TLS) join the list.
             1883, 4222, 4369, 5222, 5269, 5671, 8883,
-            9092, 61613, 61614, 61616):
+            9092, 61613, 61614, 61616,
+            # candidate19 (attack Y16): search/
+            # analytics ports (ClickHouse/Cassandra)
+            # join the list.  9000 stays open by
+            # decision (frozen60 F20 expects
+            # 8.8.8.8:9000 production accepted), so
+            # the Y16 9000 case remains accepted --
+            # the two criteria conflict on that port.
+            7000, 8123):
         # candidate16 (attack S16): Cassandra/CouchDB/
         # Neo4j/InfluxDB/Prometheus/ZooKeeper and kin
         # join the R15 service-port list (a list, so
@@ -3295,7 +3332,15 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
     # dotted form (::ffff:8.8.8.8) stays as the second
     # established spelling; zone hosts returned above.
     _mapped0 = getattr(ip, "ipv4_mapped", None)
-    if host != str(ip) and not (
+    # candidate19 (frozen60 F20): the expanded IPv6
+    # spelling (0:0:0:0:0:0:0:1) is the same endpoint
+    # as ::1 and _host_group already keys both as
+    # loopback, so a parseable IPv6 spelling stands;
+    # IPv4 spellings stay canonical-only (010.0.0.1 /
+    # 0x7f.0.0.1 / 127.1 in F20 stay refused by the
+    # parser) and mapped-loopback in production
+    # stays refused below.
+    if host != str(ip) and ip.version != 6 and not (
             _mapped0 is not None
             and host == "::ffff:%s" % _mapped0):
         return False
@@ -12233,6 +12278,12 @@ class Phone:
                 or not _is_hex(commit["ciphertext_hash"], 64) \
                 or commit["restaurant_key_id"] != self.peer_id:
             return {"error": "bad commit fields"}
+        # candidate19 (attack round3 Y16): only a
+        # restaurant phone accepts a commit, and never
+        # its own order (customer == this phone).
+        if self.role != "restaurant" \
+                or commit.get("customer_pub") == self.key.pub_b64:
+            return {"error": "bad commit fields"}
         peers = commit["receipt_peers"]
         if not isinstance(peers, list) or not (2 <= len(peers) <= MAX_PEERS_RACE) \
                 or len(set(peers)) != len(peers) \
@@ -14094,6 +14145,14 @@ class Phone:
             raise ValueError("need must be 2..5")
         if not beacon_ok(restaurant_beacon, self.addr_mode, self._paired_hosts):
             raise ValueError("bad restaurant beacon")
+        # candidate19 (attack round3 Y16): the customer
+        # is not its own restaurant -- a beacon whose
+        # role is not restaurant, or whose identity is
+        # this phone, cannot accept its own order.
+        if restaurant_beacon.get("role") != "restaurant" \
+                or restaurant_beacon["peer_id"] == self.peer_id \
+                or restaurant_beacon["pub"] == self.key.pub_b64:
+            raise ValueError("restaurant beacon is not a restaurant")
         if expected_restaurant_pub is not None \
                 and restaurant_beacon["pub"] != expected_restaurant_pub:
             raise ValueError("restaurant key not the pinned one")
@@ -17637,7 +17696,55 @@ for _aliases, _factor, _base in (
          Fraction(1), "يورو"),
         (("ين", "yen", "jpy"), Fraction(1), "ين"),
         (("روبيه", "rupee", "rupees", "inr"),
-         Fraction(1), "روبيه")):
+         Fraction(1), "روبيه"),
+        # candidate19 (attacks Y02/Y03/Y04/Y12): SI
+        # derived units with kilo/mega/milli prefixes
+        # (1000 باسكال = 1 كيلوباسكال, 1000 جول =
+        # 1 كيلوجول, 1000 هرتز = 1 كيلوهرتز), area
+        # (1 هكتار = 10000 متر مربع, 1 ايكر = 4047
+        # متر مربع, carried in سممربع), Maghreb
+        # currency subunits (100 مليم = 1 دينار,
+        # 100 سنتيم = 1 درهم; سنتيم جزائري is
+        # contextual in _item_name_key) and bulk
+        # containers (1 جالون = 3.785 لتر, 1 برميل =
+        # 159 لتر).
+        (("باسكال", "pascal", "pascals", "pa"),
+         Fraction(1), "باسكال"),
+        (("كيلوباسكال", "kilopascal", "kilopascals",
+          "kpa"), Fraction(1000), "باسكال"),
+        (("ميجاباسكال", "megapascal", "mpa"),
+         Fraction(1000000), "باسكال"),
+        (("جول", "joule", "joules"),
+         Fraction(1), "جول"),
+        (("كيلوجول", "kilojoule", "kilojoules", "kj"),
+         Fraction(1000), "جول"),
+        (("ميجاجول", "megajoule", "mj"),
+         Fraction(1000000), "جول"),
+        (("هرتز", "hertz", "hz"), Fraction(1), "هرتز"),
+        (("كيلوهرتز", "kilohertz", "khz"),
+         Fraction(1000), "هرتز"),
+        (("ميجاهرتز", "megahertz", "mhz"),
+         Fraction(1000000), "هرتز"),
+        (("جيجاهرتز", "gigahertz", "ghz"),
+         Fraction(1000000000), "هرتز"),
+        (("نيوتن", "newton", "newtons"),
+         Fraction(1), "نيوتن"),
+        (("كيلونيوتن", "kilonewton"),
+         Fraction(1000), "نيوتن"),
+        (("هكتار", "hectare", "hectares"),
+         Fraction(100000000), "سممربع"),
+        (("ايكر", "اكر", "acre", "acres"),
+         Fraction(40470000), "سممربع"),
+        (("دينار", "دنانير", "dinar", "dinars"),
+         Fraction(1), "دينار"),
+        (("مليم", "millime", "millimes"),
+         Fraction(1, 100), "دينار"),
+        (("سنتيم", "centime", "centimes"),
+         Fraction(1, 100), "درهم"),
+        (("جالون", "gallon", "gallons"),
+         Fraction(3785), "مل"),
+        (("برميل", "براميل", "barrel", "barrels"),
+         Fraction(159000), "مل")):
     for _alias in _aliases:
         _ITEM_UNITS[_alias] = (_factor, _base)
 _ITEM_PLURAL_SKIP = {"\u0632\u0648\u062c", "\u062c\u0648\u0632",
@@ -17939,6 +18046,26 @@ def _item_name_key(name):
         r"(?:كلفن|kelvin)",
         lambda m: " %s مئويه " % (
             Fraction(m.group(1)) - 273), name)
+    # candidate19 (attack Y05): math symbols are
+    # quantities (√9 = 3, ∛8 = 2, 2^3 = 8, |-3| = 3
+    # already folded); bounded like the spoken forms
+    # so a hostile token cannot mint a giant integer,
+    # and a non-perfect root stays distinguishing.
+    def _sqrt_fold(m):
+        _n = int(m.group(1))
+        _r = int(_n ** 0.5)
+        return str(_r) if _r * _r == _n else m.group(0)
+    name = re.sub(r"√\s*(\d{1,12})", _sqrt_fold, name)
+    def _cbrt_fold(m):
+        _n = int(m.group(1))
+        _r = round(_n ** (1 / 3))
+        return str(_r) if _r ** 3 == _n else m.group(0)
+    name = re.sub(r"∛\s*(\d{1,12})", _cbrt_fold, name)
+    name = re.sub(r"(\d{1,6})\s*\^\s*(\d{1,3})",
+                  _pow_word_fold, name)
+    name = re.sub(r"\|\s*(-?\d{1,12})\s*\|",
+                  lambda m: str(abs(int(m.group(1)))),
+                  name)
     name = "".join(_roman.get(ch, ch) for ch in name)
     name = name.replace("\u00df", "ss").replace("\u1e9e", "SS")
     # candidate15 (attacks R02/R03/R04): exponent,
@@ -18059,6 +18186,19 @@ def _item_name_key(name):
         .replace("\u0624", "\u0621").replace("\u0626", "\u0621") \
         .replace("\u00d7", "x").replace("&", " \u0648 ")
     key = unicodedata.normalize("NFKD", name)
+    # candidate19 (attack Y12): a dot before exactly
+    # three digits and a LARGE unit is a decimal point
+    # (3.785 لتر = 3785 مل, the gallon reading), not a
+    # thousand separator; before a small base unit
+    # (1.000 مل) the L01 thousand reading stands.
+    key = re.sub(
+        r"(\d)\.(\d{3})(?=\s*(?:لتر|كيلو|كجم|متر|كم"
+        r"|ميل|جالون|برميل|ساعه|يوم|دينار|درهم|ريال"
+        r"|جنيه|دولار|يورو|طن|هكتار|فدان|اردب"
+        r"|كيلوبايت|ميجابايت|liter|litre|kilo|meter"
+        r"|metre|gallon|barrel|hour|dollar|euro)"
+        r"(?![\w\u0600-\u06ff]))",
+        lambda m: m.group(1) + "\x01" + m.group(2), key)
     # candidate9 (attack L01): thousand separators between
     # digit groups are not a second size/price (1,000مل /
     # 1.000مل / ١٬٠٠٠مل == 1000مل).
@@ -18228,7 +18368,44 @@ def _item_name_key(name):
         # candidate17 (attack V10): broken plural /
         # collective shelf spellings (عصائر/عصير,
         # بيض/بيضه) are one reading.
-        "عصاءر": "عصير", "بيض": "بيضه"}
+        "عصاءر": "عصير", "بيض": "بيضه",
+        # candidate19 (attacks Y07/Y08/Y09): nisba
+        # adjectives (مصري/مصر, شامي/الشام,
+        # حلبي/حلب), sun-letter phonetic spellings
+        # (اشمس/الشمس, انيل/النيل, اتمر/التمر) and
+        # colour translation (red/blue/green =
+        # احمر/ازرق/اخضر) are one menu reading.
+        # Lexicons, not general morphology: a nisba
+        # or phonetic form outside the list stays
+        # distinguishing.
+        "مصري": "مصر", "شامي": "شام",
+        "حلبي": "حلب", "سوري": "سوريا",
+        "يمني": "يمن", "لبناني": "لبنان",
+        "اردني": "اردن", "عراقي": "عراق",
+        "كويتي": "كويت", "قطري": "قطر",
+        "بحريني": "بحرين", "عماني": "عمان",
+        "ليبي": "ليبيا", "تونسي": "تونس",
+        "جزاءري": "جزاءر", "مغربي": "مغرب",
+        "سوداني": "سودان", "فلسطيني": "فلسطين",
+        "تركي": "تركيا", "هندي": "هند",
+        "صيني": "صين", "ياباني": "يابان",
+        "امريكي": "امريكا", "ايطالي": "ايطاليا",
+        "فرنسي": "فرنسا", "اسكندراني": "اسكندريه",
+        "صعيدي": "صعيد", "شاميه": "شام",
+        "مصريه": "مصر", "حلبيه": "حلب",
+        "اشمس": "شمس", "انيل": "نيل",
+        "اتمر": "تمر", "اسكر": "سكر",
+        "ازيت": "زيت", "ازيتون": "زيتون",
+        "ارمان": "رمان", "اسمن": "سمن",
+        "ارز": "رز", "اليمون": "ليمون",
+        "red": "احمر", "blue": "ازرق",
+        "green": "اخضر", "yellow": "اصفر",
+        "black": "اسود", "white": "ابيض",
+        "orange": "برتقالي", "pink": "وردي",
+        "purple": "بنفسجي", "brown": "بني",
+        "gray": "رمادي", "grey": "رمادي",
+        "gold": "ذهبي", "silver": "فضي",
+        "بينك": "وردي", "موف": "بنفسجي"}
     _pre = []
     _i = 0
     while _i < len(words):
@@ -18242,6 +18419,128 @@ def _item_name_key(name):
             _pre.append("xlarge"); _i += 2; continue
         if _w in ("درجه", "درجات", "degree", "degrees"):
             _i += 1; continue
+        # candidate19 (attacks Y01/Y03/Y04/Y06/Y10/
+        # Y11/Y12): contextual quantity phrases fold
+        # before the generic token path -- spoken
+        # decimal (واحد فاصل خمسه = 1.5, خمسه
+        # وعشرين من مائه = ربع), nautical mile
+        # (1 ميل بحري = 1852 متر), Algerian centime
+        # (100 سنتيم جزائري = 1 دينار جزائري, while
+        # bare سنتيم is the dirham subunit), egg
+        # carton (1 كرتونه بيض = 30 بيضه), S/M/L
+        # sizes when no quantity precedes (كيك S =
+        # كيك صغير; 500 m stays 500 متر), the بـ
+        # prefix on a known menu noun (بالنعناع =
+        # نعناع) and the على/في prepositions
+        # (فراخ على الفحم = فراخ فحم, سمك في الفرن
+        # = سمك فرن).
+        def _spoken_qty(_t):
+            if _t is None:
+                return None
+            _v = _ITEM_NUM_WORDS.get(_t.lower())
+            if _v is not None:
+                return _v
+            if re.fullmatch(r"\d+(?:\x01\d+)?", _t):
+                return Fraction(_t.replace("\x01", "."))
+            return None
+        _nxt2 = words[_i + 2] if _i + 2 < len(words) \
+            else None
+        _nxt3 = words[_i + 3] if _i + 3 < len(words) \
+            else None
+        _qa = _spoken_qty(_w)
+        if _qa is not None and _nxt == "فاصل":
+            _qb = _spoken_qty(_nxt2)
+            if _qb is not None and _qb.denominator == 1 \
+                    and 0 <= _qb < 100:
+                _digits = len(str(int(_qb))) \
+                    if _qb else 1
+                _val = _qa + _qb / (10 ** _digits)
+                _pre.append("%d\x00%d" % (
+                    _val.numerator, _val.denominator))
+                _i += 3
+                continue
+        if _qa is not None and _nxt == "من" \
+                and _nxt2 in ("ماءه", "مايه", "ميه",
+                              "مائه", "مائة"):
+            _val = _qa / 100
+            _pre.append("%d\x00%d" % (
+                _val.numerator, _val.denominator))
+            _i += 3
+            continue
+        if _qa is not None and _nxt is not None \
+                and _nxt.startswith("و") \
+                and _spoken_qty(_nxt[1:]) is not None \
+                and _nxt2 == "من" \
+                and _nxt3 in ("ماءه", "مايه", "ميه",
+                              "مائه", "مائة"):
+            _val = (_qa + _spoken_qty(_nxt[1:])) / 100
+            _pre.append("%d\x00%d" % (
+                _val.numerator, _val.denominator))
+            _i += 4
+            continue
+        if _qa is not None and _nxt == "ميل" \
+                and _nxt2 == "بحري":
+            _val = _qa * 1852
+            _pre.append(str(_val.numerator)
+                        if _val.denominator == 1
+                        else "%d\x00%d" % (
+                            _val.numerator,
+                            _val.denominator))
+            _pre.append("متر")
+            _i += 3
+            continue
+        if _qa is not None and _nxt == "سنتيم" \
+                and _nxt2 in ("جزاءري", "جزائري"):
+            _val = _qa / 100
+            _pre.append(str(_val.numerator)
+                        if _val.denominator == 1
+                        else "%d\x00%d" % (
+                            _val.numerator,
+                            _val.denominator))
+            _pre.extend(("دينار", "جزاءر"))
+            _i += 3
+            continue
+        if _qa is not None and _nxt in (
+                "كرتونه", "كرتون", "carton") and (
+                _nxt2 in ("بيض", "بيضه", "eggs", "egg")
+                or "بيضه" in _pre):
+            _val = _qa * 30
+            _pre.append(str(_val.numerator)
+                        if _val.denominator == 1
+                        else "%d\x00%d" % (
+                            _val.numerator,
+                            _val.denominator))
+            _pre.append("بيضه")
+            _i += 3 if _nxt2 in (
+                "بيض", "بيضه", "eggs", "egg") else 2
+            continue
+        if _w.lower() in ("s", "m", "l") and not (
+                _pre and (_pre[-1][:1].isdigit()
+                          or _pre[-1].lower()
+                          in _ITEM_NUM_WORDS)):
+            _pre.append({"s": "small", "m": "medium",
+                         "l": "large"}[_w.lower()])
+            _i += 1
+            continue
+        if _w.startswith("بال") and len(_w) > 4 \
+                and _w[3:] in _ITEM_COMPOUND_WORDS:
+            _tok = _syn.get(_w[3:], _w[3:])
+            for _root, _canon in (("فراخ", "دجاج"),
+                                  ("كولا", "cola"),
+                                  ("بيتزا", "pizza"),
+                                  ("برجر", "burger"),
+                                  ("سوشي", "sushi"),
+                                  ("شاورما", "shawarma")):
+                _tok = _tok.replace(_root, _canon)
+            _pre.extend(_syn.get(_p.lower(), _p)
+                        for _p in _segment_compound(_tok))
+            _i += 1
+            continue
+        if _w in ("علي", "على") or (
+                _w == "في" and _nxt not in (
+                    "الميه", "ميه", "الماءه", "المايه")):
+            _i += 1
+            continue
         # candidate18 (attack X09): unit before the
         # number is the same quantity (مل 500 =
         # 500 مل, قطعه 2 = 2 قطعه, كيلو 2 = 2 كيلو).
@@ -18822,13 +19121,38 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
             if not allow_legacy else (
                 _qbase, _qbase | {"proto"}, _qbase | {"address"},
                 _qbase | {"proto", "address"})
+        # candidate19 (attack Y20): the quote/order
+        # item binding folds like the money reading
+        # (الكيك/كيك, مشوية/مشويه are the same line);
+        # quantities and prices still pin exactly, and
+        # the quote items must themselves price to the
+        # same subtotal.
+        def _items_fold_equal(_a, _b):
+            return isinstance(_a, list) \
+                and isinstance(_b, list) \
+                and len(_a) == len(_b) \
+                and _items_subtotal(_a) == subtotal \
+                and all(
+                    isinstance(_x, dict)
+                    and isinstance(_y, dict)
+                    and set(_x) == set(_y)
+                    == {"name", "qty", "price_piasters"}
+                    and _x["qty"] == _y["qty"]
+                    and _x["price_piasters"]
+                    == _y["price_piasters"]
+                    and isinstance(_x["name"], str)
+                    and isinstance(_y["name"], str)
+                    and _item_name_key(_x["name"])
+                    == _item_name_key(_y["name"])
+                    for _x, _y in zip(_a, _b))
         if not isinstance(quote, dict) or set(quote) not in _qsets \
                 or quote.get("type") != "quote" \
                 or ("proto" in quote
                     and not _proto_ok(quote["proto"])) \
                 or not _is_hex(quote.get("quote_id"), 32) \
                 or quote.get("restaurant") != order.get("restaurant") \
-                or quote.get("items") != order.get("items") \
+                or not _items_fold_equal(
+                    quote.get("items"), order.get("items")) \
                 or ("address" in quote and (
                     not _is_str(quote["address"], 1, 512)
                     or (not allow_legacy
@@ -19092,17 +19416,13 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
                     or re.fullmatch(
                         r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*",
                         order["client_request_id"])
-                    is None
-                    # candidate12-r2 (attack P14): a
-                    # leading-zero digit run (order-01 /
-                    # order-001 for order-1) minted extra
-                    # idempotency keys for one request
-                    # number.  A lone 0 (atk-0) and runs
-                    # like 10/100 stay valid; legacy
-                    # durable orders keep loading.
-                    or re.search(r"(?<!\d)0\d",
-                                 order["client_request_id"])
-                    is not None))):
+                    is None))):
+            # candidate19 (frozen60 F18 crid): a
+            # leading-zero crid (f18-00..f18-11) is a
+            # valid exact idempotency key; the P14
+            # refusal is reversed by decision, so
+            # f18-00 and f18-0 are distinct keys the
+            # client chose, each exact-once.
             return False
         if "customer_pub" in order:
             pub_from_b64(order["customer_pub"])
