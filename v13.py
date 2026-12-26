@@ -1379,8 +1379,10 @@ _EXPECTED_ERRORS = (OSError, ValueError, TypeError, KeyError,
 def _cap_dict(d, limit):
     while len(d) > limit:
         d.pop(next(iter(d)))          # evict oldest insertion
-_HEX = re.compile(r"^[0-9a-f]+$")
-_B64 = re.compile(r"^[A-Za-z0-9_-]+$")
+# candidate5 (attack F1): \A/\Z, not ^/$ -- $ matches before a
+# trailing newline, so 63 hex + "\n" passed as a 64-char id.
+_HEX = re.compile(r"\A[0-9a-f]+\Z")
+_B64 = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
 # ---------------------------------------------------------------- P-256 ----
 P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
@@ -2257,6 +2259,17 @@ def _has_visible_text(v):
 
 def _has_bidi_control(v):
     return type(v) is str and any(ch in _BIDI_CONTROLS for ch in v)
+
+
+def _display_text_ok(v):
+    """candidate5 (attack F19): display/identifier text must carry
+    visible text and no control/format/line-separator characters
+    (Cc/Cf/Zl/Zp/Cs: ESC/NUL/LF/TAB/DEL, U+0085, U+2028/2029,
+    bidi and zero-width format) -- terminal/log injection and
+    receipt line-breaking, fail closed."""
+    return _has_visible_text(v) and not any(
+        unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs")
+        for ch in v)
 
 
 def _is_hex(v, n):
@@ -4014,10 +4027,8 @@ def _beacon_shape_ok(b, addr_mode="simulation", paired_hosts=()):
                 or b["role"] not in ROLES:
             return False
         if not _is_str(b["label"], 1, 64) or not _is_str(b["region"], 1, 64) \
-                or not _has_visible_text(b["label"]) \
-                or not _has_visible_text(b["region"]) \
-                or _has_bidi_control(b["label"]) \
-                or _has_bidi_control(b["region"]):
+                or not _display_text_ok(b["label"]) \
+                or not _display_text_ok(b["region"]):
             return False
         if not _valid_addr(b["addr"], min_port=1024,
                            addr_mode=addr_mode,
@@ -4088,8 +4099,7 @@ def make_beacon(phone, region, ttl=3600):
     server = getattr(phone, "server", None)
     if server is not None and not getattr(server, "alive", False):
         raise Down("phone stopped")
-    if not _is_str(region, 1, 64) or not _has_visible_text(region) \
-            or _has_bidi_control(region) \
+    if not _is_str(region, 1, 64) or not _display_text_ok(region) \
             or not _is_int(ttl, 1, BEACON_MAX_TTL):
         raise ValueError("bad beacon params")
     # Reserve AND persist the sequence under the same state-file lock
@@ -5925,8 +5935,7 @@ class MeetingPoint:
             return {"ok": True, "proto": PROTOCOL_VERSION}
         if cmd == "lookup" and set(msg) == {"cmd", "proto", "region"}:
             if not _is_str(msg["region"], 1, 64) \
-                    or not _has_visible_text(msg["region"]) \
-                    or _has_bidi_control(msg["region"]):
+                    or not _display_text_ok(msg["region"]):
                 return {"error": "bad region"}
             with self._lock:
                 if not self.server.alive:
@@ -11686,8 +11695,7 @@ class Phone:
     def discover(self, points, region):
         if not self.server.alive:
             raise Down("phone stopped")
-        if not _is_str(region, 1, 64) or not _has_visible_text(region) \
-                or _has_bidi_control(region) \
+        if not _is_str(region, 1, 64) or not _display_text_ok(region) \
                 or not isinstance(points, (list, tuple)) \
                 or len(points) > 16:
             raise ValueError("bad discover params")
@@ -11990,6 +11998,17 @@ class Phone:
                         restaurant_beacon["pub"] \
                     or list(cached.get("restaurant_addr", [])) != \
                         list(restaurant_beacon["addr"]) \
+                    or not isinstance(cached.get("restaurant_beacon"),
+                                      dict) \
+                    or cached["restaurant_beacon"].get("peer_id") != \
+                        restaurant_beacon["peer_id"] \
+                    or cached["restaurant_beacon"].get("pub") != \
+                        restaurant_beacon["pub"] \
+                    or list(cached["restaurant_beacon"].get(
+                        "addr", [])) != list(restaurant_beacon["addr"]) \
+                    or not beacon_ok(cached["restaurant_beacon"],
+                                     self.addr_mode,
+                                     self._paired_hosts) \
                     or not _is_hex(cached.get("nonce"), 32) \
                     or cached.get("order_id") != \
                         "ord-" + cached["nonce"] \
@@ -12120,8 +12139,7 @@ class Phone:
             # old tests did exactly that and need address=...).
             raise ValueError("quote address required")
         if not _is_str(address, 1, 512) \
-                or not _has_visible_text(address) \
-                or _has_bidi_control(address):
+                or not _display_text_ok(address):
             raise ValueError("bad quote address")
         total = subtotal + delivery_fee_piasters \
             + service_fee_piasters - discount_piasters
@@ -12554,6 +12572,11 @@ class Phone:
                 "peer_addrs": [b["addr"] for b in used],
                 "peer_beacons": used,
                 "restaurant_addr": restaurant_beacon["addr"],
+                # candidate5 (attack F9): the signed restaurant
+                # beacon travels with prepared, so confirm can bind
+                # restaurant_addr to restaurant_pub/id instead of
+                # trusting a caller-edited address.
+                "restaurant_beacon": restaurant_beacon,
                 "restaurant_pub": restaurant_beacon["pub"],
                 "restaurant_id": restaurant_beacon["peer_id"],
                 "peer_hosts": len({_host_group(b["addr"]) for b in used})}
@@ -12802,6 +12825,22 @@ class Phone:
         if not _valid_addr(prepared.get("restaurant_addr"), min_port=1024,
                            addr_mode=self.addr_mode, paired_hosts=self._paired_hosts):
             return {"state": "DRAFT", "reason": "bad restaurant address"}
+        # candidate5 (attack F9): restaurant_addr must be the addr
+        # of a valid signed beacon for THIS restaurant key/id --
+        # a tampered/stale address is DRAFT, never a confirmed
+        # record pointing at another restaurant (which then also
+        # poisoned the idempotent re-confirm return).
+        _rbeacon = prepared.get("restaurant_beacon")
+        if not isinstance(_rbeacon, dict) \
+                or not beacon_ok(_rbeacon, self.addr_mode,
+                                 self._paired_hosts) \
+                or _rbeacon.get("peer_id") != prepared.get("restaurant_id") \
+                or _rbeacon.get("pub") != prepared.get("restaurant_pub") \
+                or list(_rbeacon.get("addr", [])) != \
+                    list(prepared["restaurant_addr"]):
+            return {"state": "DRAFT",
+                    "reason": "restaurant address not beacon-bound, "
+                              "re-prepare"}
         receipts = prepared.get("receipts")
         beacons = prepared.get("peer_beacons")
         peer_addrs = prepared.get("peer_addrs")
@@ -14891,10 +14930,20 @@ def _items_subtotal(items):
         # composed and decomposed spellings of one visible name
         # cannot carry two prices; bidi controls / invisible-only
         # names are display forgery, refused outright.
-        if not _has_visible_text(item["name"]) \
-                or _has_bidi_control(item["name"]):
+        # candidate5 (attacks F18/F19): control/format characters
+        # refused outright (Cc/Cf/Zl/Zp/Cs), and the comparison
+        # key additionally folds what display cannot distinguish:
+        # NFKC (fullwidth), variation selectors / combining
+        # grapheme joiner, and edge whitespace (incl. ideographic
+        # space) -- one visible name, one price, every spelling.
+        if not _display_text_ok(item["name"]):
             return None
-        _name_key = unicodedata.normalize("NFC", item["name"])
+        _name_key = unicodedata.normalize(
+            "NFKC", item["name"]).strip()
+        _name_key = "".join(
+            ch for ch in _name_key
+            if ch not in "\u034f\ufe0e\ufe0f"
+            and unicodedata.category(ch) != "Cf").strip()
         if prices.setdefault(_name_key,
                              item["price_piasters"]) \
                 != item["price_piasters"]:
@@ -14948,8 +14997,7 @@ def _valid_quote(quote, order, subtotal, restaurant_pub=None,
                 or ("address" in quote and (
                     not _is_str(quote["address"], 1, 512)
                     or (not allow_legacy and (
-                        not _has_visible_text(quote["address"])
-                        or _has_bidi_control(quote["address"])))
+                        not _display_text_ok(quote["address"])))
                     or order.get("address") != quote["address"])):
             return False
         pub_from_b64(quote["restaurant_pub"])
@@ -15068,11 +15116,12 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
                 not _is_str(order["address"],
                             0 if allow_legacy else 1, 512)
                 or (not allow_legacy and (
-                    not _has_visible_text(order["address"])
-                    or _has_bidi_control(order["address"])))):
+                    not _display_text_ok(order["address"])))):
             return False
-        if "client_request_id" in order \
-                and not _is_str(order["client_request_id"], 1, 64):
+        if "client_request_id" in order and (
+                not _is_str(order["client_request_id"], 1, 64)
+                or (not allow_legacy and not _display_text_ok(
+                    order["client_request_id"]))):
             return False
         if "customer_pub" in order:
             pub_from_b64(order["customer_pub"])
