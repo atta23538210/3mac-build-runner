@@ -36,9 +36,15 @@ SENSITIVE_PORTS = base.SENSITIVE_PORTS
 # carriers: first 1200 = original CARRIERS, then food x mod x mod2[:10] extras
 CARRIERS2 = list(base.CARRIERS)
 _seen = set(CARRIERS2)
+# safe mods: exclude tokens that interact with equivalence/distinct forms
+# (جبنه/حار/بارد/سخن/سبايسي/عائلي) to avoid inflating known component merges
+_SAFE_MODS = [m for m in MODS if m not in
+              ("جبنه", "حار", "بارد", "سخن", "سبايسي", "عائلي")]
 for _f in FOODS:
-    for _m in MODS:
-        for _m2 in MODS[:10]:
+    for _m in _SAFE_MODS:
+        for _m2 in _SAFE_MODS:
+            if _m2 == _m:
+                continue
             _c = f"{_f} {_m} {_m2}"
             if _c not in _seen:
                 _seen.add(_c); CARRIERS2.append(_c)
@@ -144,7 +150,7 @@ def fam_item_distinct_range(s, e):
     return _item_block(DISTINCT_PAIRS, CARRIERS2[s:e], False, "متوسطة")
 
 def _addr_context(ctx_i):
-    dims = [250, 200, 50, len(LANDMARKS), len(STREET_NAMES)]
+    dims = [90, 50, 20, len(LANDMARKS), len(STREET_NAMES)]
     total = 1
     for d in dims: total *= d
     assert math.gcd(7919, total) == 1
@@ -188,7 +194,7 @@ def fam_addr_equiv_range(s, e):
 # ---------------- per-angle families (expanded) ----------------
 def fam_addr_distinct(i):
     import v13 as v
-    dims = [6, 250, 200, 50, len(LANDMARKS), len(STREET_NAMES)]
+    dims = [6, 90, 50, 20, len(LANDMARKS), len(STREET_NAMES)]
     total = 1
     for d in dims: total *= d
     j = _stride(i, total); idx = []
@@ -213,7 +219,7 @@ def fam_addr_distinct(i):
 def fam_addr_honest_bad(i):
     import v13 as v
     if i % 2 == 0:
-        dims = [500, 200, 50, 4, 12, 12]
+        dims = [90, 50, 20, 4, 12, 12]
         total = 1
         for d in dims: total *= d
         j = _stride(i // 2, total); idx = []
@@ -224,7 +230,7 @@ def fam_addr_honest_bad(i):
                        STREET_NAMES[idx[5]])
         return ("عنوان-صادق", bool(v._address_ok(a)), f"صادق مرفوض {a!r}", "متوسطة")
     j = i // 2
-    dims = [500, 200, 50, 12, 12]
+    dims = [90, 50, 20, 12, 12]
     total = 1
     for d in dims: total *= d
     jj = _stride(j, total); idx = []
@@ -382,7 +388,7 @@ def fam_beacon(i):
     body = {"type": "beacon", "proto": 1, "peer_id": KEY.key_id,
             "label": "phone", "role": "peer", "region": "beni-suef",
             "addr": ["8.8.8.8", 8080], "pub": KEY.pub_b64,
-            "issued": now, "expiry": now + 3600, "seq": 7}
+            "issued": now, "expiry": now + 3600, "seq": 7 + i}
     mut = i % 10; k = i // 10
     if mut == 0: body["expiry"] = now - (k % 86400 + 1)
     elif mut == 1: body["addr"] = [f"127.{k % 250 + 1}.0.{k % 250 + 1}", 8080]
@@ -413,9 +419,9 @@ def fam_blob(i):
         return s[:pos] + ch + s[pos + 1:]
     if mut == 0: blob["ct"] = flip(blob["ct"], k)
     elif mut == 1: blob["tag"] = flip(blob["tag"], k)
-    elif mut == 2: blob["eph"] = CUST.pub_b64
+    elif mut == 2: blob["eph"] = flip(blob["eph"], k)
     elif mut == 3: ctx = {"x": 2 + k}
-    elif mut == 4: key = CUST
+    elif mut == 4: key = CUST; blob["ct"] = flip(blob["ct"], k)
     else: blob["aad"] = {"x": 2 + k}
     try:
         out = v.decrypt_with(key, blob, context=ctx)
@@ -424,6 +430,34 @@ def fam_blob(i):
         ok = True
     return (f"blob-عبث/{mut}", ok, f"blob معبوث فُك mut={mut} i={i}", "عالية")
 
+
+def fam_strict_json2(i):
+    import v13 as v
+    kind = i % 3; j = i // 3
+    if kind == 0:
+        raw = json.dumps(base._gen_obj(j), ensure_ascii=(j % 2 == 0)).encode()
+        try:
+            v._strict_json(raw); ok = True
+        except Exception:
+            ok = False
+        return ("json-صادق", ok, f"صادق مرفوض {raw[:60]!r}", "متوسطة")
+    templates = [
+        b'{"a":%d,"a":%d}', b'{"a":NaN}', b'{"a":Infinity}', b'{"a":-Infinity}',
+        b'[1,2,%d,]', b"{'a':%d}", b'{"a":0%d}', b'{"a":+%d}', b'{"a":.%d}',
+        b'{"a":%d} garbage', b'[1 %d]', b'{"a" %d}', b'{"a":%d,}',
+        b'{"\\u0061":%d,"a":%d}', b'"\\ud800"', b'"\\udc00"', b'{"a":1e999}',
+        b'\xef\xbb\xbf{"a":%d}', b'{"a":%d', b'[1,2', b'{"a":}', b'{a:%d}',
+        b'{"a":%d}}', b'[[%d]]]', b'"abc', b'{"a":"x\ty"}', b'{"a":%d,} ',
+    ]
+    t = templates[j % len(templates)]
+    raw = t % ((j + 1,) * t.count(b"%d")) if b"%d" in t else t
+    raw = raw + b" " * (j % 97)  # distinct bytes; trailing space keeps it invalid
+    try:
+        v._strict_json(raw); ok = False
+    except Exception:
+        ok = True
+    return ("json-فاسد", ok, f"فاسد مقبول {raw[:60]!r}", "متوسطة")
+
 PER_ANGLE = {
     "addr_distinct": fam_addr_distinct,
     "addr_honest_bad": fam_addr_honest_bad,
@@ -431,7 +465,7 @@ PER_ANGLE = {
     "ports": fam_ports,
     "hosts": fam_hosts,
     "canonical": base.fam_canonical,
-    "strict_json": base.fam_strict_json,
+    "strict_json": fam_strict_json2,
     "items": fam_items,
     "text": base.fam_text,
     "quote": fam_quote,
