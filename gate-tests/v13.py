@@ -8123,6 +8123,14 @@ def _parse_tombstone_raw(raw, key, allow_legacy=False):
             _anchor[7], _anchor[8], _anchor[9])
 
 
+# hardening-retry: sentinel for propagate()'s default retry
+# policy. A distinct object, NOT None: retries=None passed
+# explicitly is an invalid value under the old semantics
+# (ValueError) and must stay so; only an OMITTED argument
+# selects the product retry policy in propagate().
+_PROPAGATE_DEFAULT = object()
+
+
 class Phone:
     """Simulated phone. peer_id is the key fingerprint, never a claim."""
 
@@ -15950,7 +15958,111 @@ class Phone:
                 if self.outbox_path:
                     _cap_dict(self._confirmed, MAX_CONFIRMED_CACHE)
                 return _strict_json(canonical(record))
-    def propagate(self, record, retries=1, backoff=0.2):
+    # App-layer retry policy (hardening-retry, single change).
+    # The default propagate(record) presentation used to be a
+    # single attempt: under load a commit can time out or be
+    # refused busy while the record stays CONFIRMED_LOCAL in
+    # the outbox, re-presentable under the SAME nonce -- the
+    # restaurant dedupes by nonce and returns the same accept,
+    # so re-presentation cannot duplicate the order. The
+    # default policy now re-presents the identical record
+    # after 2, 5, 15, 60, 180s (at most 6 presentations,
+    # 262s of waits) while the answer is CONFIRMED_LOCAL for
+    # a transient reason (timeout / transport / busy), then
+    # returns the last state with attempts and elapsed time.
+    # No retry on DRAFT (signed definitive refusal), on an
+    # expired commit, or on a deterministically bad/mismatched
+    # record. Explicit retries/backoff keep the old semantics
+    # literally, including the 23.5s total propagate budget;
+    # the default policy has its own explicit bound above
+    # instead of that budget. on_status, if given, is called
+    # with state CONFIRMING (Arabic label «جاري التأكيد» for
+    # the customer UI; no real UI is wired yet) before each
+    # retry wait, and once with the final state at the end.
+    CONFIRMING_STATE = "CONFIRMING"
+    CONFIRMING_LABEL_AR = "جاري التأكيد"
+    _RETRY_DELAYS = (2, 5, 15, 60, 180)
+    _RETRY_NONRETRYABLE_REASONS = frozenset({
+        "commit expired", "bad record", "blob context mismatch"})
+
+    def propagate(self, record, retries=_PROPAGATE_DEFAULT,
+                  backoff=_PROPAGATE_DEFAULT, on_status=None):
+        if on_status is not None and not callable(on_status):
+            raise ValueError("bad on_status")
+        _t0 = time.monotonic()
+        _order_id = _nonce = None
+        if isinstance(record, dict) \
+                and isinstance(record.get("commit"), dict):
+            _order_id = record["commit"].get("order_id")
+            _nonce = record["commit"].get("nonce")
+
+        def _notify(state, attempt, delay_s=None):
+            if on_status is None:
+                return
+            payload = {"state": state, "attempt": attempt,
+                       "order_id": _order_id, "nonce": _nonce,
+                       "elapsed_s": time.monotonic() - _t0}
+            if state == self.CONFIRMING_STATE \
+                    or state == "CONFIRMED_LOCAL":
+                payload["label_ar"] = self.CONFIRMING_LABEL_AR
+            elif state == "ACCEPTED":
+                payload["label_ar"] = "تم التأكيد"
+            if delay_s is not None:
+                payload["delay_s"] = delay_s
+            on_status(payload)
+
+        if retries is not _PROPAGATE_DEFAULT \
+                or backoff is not _PROPAGATE_DEFAULT:
+            # Explicit caller: old semantics literally.
+            result = self._propagate_once(
+                record,
+                retries=1 if retries is _PROPAGATE_DEFAULT
+                else retries,
+                backoff=0.2 if backoff is _PROPAGATE_DEFAULT
+                else backoff)
+            if isinstance(result, dict):
+                _notify(result.get("state"), 1)
+            return result
+
+        result = None
+        presentations = 0
+        delays_used = []
+        for i in range(len(self._RETRY_DELAYS) + 1):
+            presentations = i + 1
+            try:
+                result = self._propagate_once(
+                    record, retries=1, backoff=0.2)
+            except Down:
+                result = {"state": "CONFIRMED_LOCAL",
+                          "reason": "phone stopped"}
+                break
+            except (TimeoutError, OSError) as exc:
+                result = {"state": "CONFIRMED_LOCAL",
+                          "reason": type(exc).__name__}
+            if not isinstance(result, dict):
+                result = {"state": "CONFIRMED_LOCAL",
+                          "reason": "bad propagate result"}
+            if result.get("state") != "CONFIRMED_LOCAL":
+                break
+            if result.get("reason") \
+                    in self._RETRY_NONRETRYABLE_REASONS:
+                break
+            if i >= len(self._RETRY_DELAYS):
+                break
+            delay = self._RETRY_DELAYS[i]
+            delays_used.append(delay)
+            _notify(self.CONFIRMING_STATE, presentations + 1, delay)
+            time.sleep(delay)
+        out = dict(result)
+        out["attempts"] = presentations
+        out["presentations"] = presentations
+        out["retries"] = presentations - 1
+        out["delays_used"] = delays_used
+        out["elapsed_s"] = time.monotonic() - _t0
+        _notify(out.get("state"), presentations)
+        return out
+
+    def _propagate_once(self, record, retries=1, backoff=0.2):
         # candidate21-fix-r3 (AA12): total wall budget for the
         # whole call (see _PROPAGATE_BUDGET_SECONDS).
         _prop_deadline = time.monotonic() + _PROPAGATE_BUDGET_SECONDS
