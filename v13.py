@@ -19124,10 +19124,29 @@ def _item_name_key(name):
     # جنيه abbreviation; a pack word عبوة before a
     # quantity drops, and qty عبوات qty unit multiplies
     # out (3 عبوات 500 مل = 1500 مل).
+    # hardening-price (AB05): an Arabic word glued to a
+    # quantity and unit (عصير500مل / كيك2قطعه / سكر1كيلو)
+    # is the spaced reading (عصير 500 مل), not a second
+    # item at a second price.
+    _glued = []
+    for w in words:
+        _m = re.fullmatch(
+            r"([\u0600-\u06ff]+)(\d+(?:\x01\d+)?)"
+            r"([\u0600-\u06ff]+)", w)
+        if _m:
+            _glued.extend(_m.groups())
+        else:
+            _glued.append(w)
+    words = _glued
     # candidate17 (attack V09): elongation collapse
     # must not eat a Roman numeral (III is 3, not I).
+    # hardening-price (AB06): a doubled Arabic letter is
+    # the same spelling (كييك/عصيير/برجرر = كيك/عصير/برجر),
+    # like the 3+ elongation above.
     words = [w if re.fullmatch(r"[IVXLCDM]{2,15}", w)
-             else re.sub(r"([^\d\W])\1{2,}", r"\1", w)
+             else re.sub(r"([\u0600-\u06ff])\1+", r"\1",
+                         re.sub(r"([^\d\W])\1{2,}",
+                                r"\1", w))
              for w in words]
     _syn = {
         "بيتزا": "pizza", "برجر": "burger",
@@ -19167,6 +19186,9 @@ def _item_name_key(name):
         "مش": "خاليمن", "غير": "خاليمن", "لا": "خاليمن",
         "منغير": "خاليمن",
         "كانز": "علبه", "زجاجه": "ازازه",
+        # hardening-price (AB03): كوبايه is كوب, the same
+        # drink container as كانز/علبه and ازازه/زجاجه.
+        "كوبايه": "كوب",
         "قزازه": "ازازه", "bottle": "ازازه",
         "can": "علبه",
         # candidate15 (attack R07): acronym expansion
