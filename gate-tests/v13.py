@@ -492,6 +492,10 @@ MAX_STORED_PER_RESTAURANT = 256  # Sybil flood vs one restaurant is bounded
 # the oldest entry pays 8 full stores per flushed ciphertext.
 MAX_CT_HISTORY = 8
 MAX_MEETING_BEACONS = 1024
+# candidate8 (attack K10): a full 1024-beacon table with side
+# maps is well under this; a larger file is foreign bulk and
+# must not cost a 32MB JSON parse at startup.
+MAX_MEETING_STATE_BYTES = 8 * 1024 * 1024
 # v13.27-fix-A (round-7 R7-M1): how many evicted peer_ids a point
 # remembers, to tell a RETURNING newcomer (re-announcing after an
 # eviction) from a FRESH one.  Insertion-ordered, capped FIFO: the
@@ -2222,28 +2226,34 @@ def _canonical_check(obj, depth=0, budget=None):
     budget[0] -= 1
     if budget[0] < 0 or depth > 64:
         raise ValueError("canonical: too deep/large")
+    # Returns True iff any dict key needs UTF-16 ordering
+    # (candidate8 K10); every node is still visited.
     if obj is None or type(obj) is bool:
-        return
+        return False
     if type(obj) is int:
         if not (-(2 ** 63) <= obj < 2 ** 63):
             raise ValueError("canonical: int out of range")
-        return
+        return False
     if type(obj) is str:
         str.encode(obj, "utf-8")         # raises on lone surrogates
         if len(obj) > MAX_MSG:
             raise ValueError("canonical: string too large")
-        return
+        return False
     if type(obj) is list:
+        needs = False
         for v in obj:
-            _canonical_check(v, depth + 1, budget)
-        return
+            needs = _canonical_check(v, depth + 1, budget) or needs
+        return needs
     if type(obj) is dict:
+        needs = False
         for k, v in obj.items():
             if type(k) is not str:
                 raise ValueError("canonical: non-string key")
+            if any(ch >= "\ue000" for ch in k):
+                needs = True
             _canonical_check(k, depth + 1, budget)
-            _canonical_check(v, depth + 1, budget)
-        return
+            needs = _canonical_check(v, depth + 1, budget) or needs
+        return needs
     raise ValueError("canonical: unsupported type %s" % type(obj).__name__)
 
 
@@ -2254,9 +2264,28 @@ def canonical(obj, budget_nodes=100000) -> bytes:
     # brick at ~2500 orders far below its count/byte caps.
     if type(budget_nodes) is not int or not (1 <= budget_nodes <= 10000000):
         raise ValueError("canonical: bad budget")
-    _canonical_check(obj, budget=[budget_nodes])
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=False, allow_nan=False).encode()
+    _needs_utf16 = _canonical_check(obj, budget=[budget_nodes])
+    if not _needs_utf16:
+        return json.dumps(obj, sort_keys=True,
+                          separators=(",", ":"),
+                          ensure_ascii=False,
+                          allow_nan=False).encode()
+    # candidate8 (attack K10): keys sort by UTF-16 code units
+    # (RFC 8785 JCS; Dart/JS String order), not code points --
+    # U+10000 (surrogate pair D800 DC00) precedes U+E000.  ASCII
+    # protocol keys order identically, so existing signatures
+    # are unchanged.
+    def _enc(o):
+        if o is None or type(o) is bool or type(o) is int:
+            return json.dumps(o)
+        if type(o) is str:
+            return json.dumps(o, ensure_ascii=False)
+        if type(o) is list:
+            return "[" + ",".join(_enc(v) for v in o) + "]"
+        return "{" + ",".join(
+            json.dumps(k, ensure_ascii=False) + ":" + _enc(o[k])
+            for k in sorted(o, key=lambda k: k.encode("utf-16-be"))) + "}"
+    return _enc(obj).encode()
 
 
 def sha256_hex(data: bytes) -> str:
@@ -2312,9 +2341,12 @@ def _has_visible_text(v):
     Whitespace (incl. NBSP), zero-width/format and control characters
     alone are not an address/region/item name: candidate3 rejected the
     empty address but still accepted ' ', NBSP and ZWSP (attack E20)."""
+    # candidate8 (attack K09): punctuation/symbols alone
+    # ("!!!", "$$$") are not a name/address/region -- at
+    # least one letter or number is required.
     return type(v) is str and any(
         ch not in _BLANK_FILLERS
-        and unicodedata.category(ch)[0] in "LNPS" for ch in v)
+        and unicodedata.category(ch)[0] in "LN" for ch in v)
 
 
 def _has_bidi_control(v):
@@ -2337,17 +2369,45 @@ def _display_text_ok(v):
     # (zalgo) can obscure the base text / neighbouring lines;
     # legitimate diacritics never stack this deep.
     run = 0
+    marks = bases = 0
     for ch in v:
+        # candidate8 (attack K01): default-ignorable Mn marks
+        # (CGJ, Arabic signs, Khmer inherent, Mongolian FVS,
+        # variation selectors) render nothing yet mint a
+        # distinct region/label/address/crid identity.
         if ch in _BLANK_FILLERS or unicodedata.category(ch) in (
-                "Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"):
+                "Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn") \
+                or "\u034f" == ch or "\u0610" <= ch <= "\u061a" \
+                or "\u17b4" <= ch <= "\u17b5" \
+                or "\u180b" <= ch <= "\u180d" or ch == "\u180f" \
+                or "\ufe00" <= ch <= "\ufe0f" \
+                or "\U000e0100" <= ch <= "\U000e01ef":
             return False
         if unicodedata.category(ch) in ("Mn", "Me", "Mc"):
             run += 1
+            marks += 1
             if run > 4:
                 return False
         else:
             run = 0
+            if not ch.isspace():
+                bases += 1
+    # candidate8 (attack K02): distributed zalgo -- the run
+    # cap alone lets 25 bases x 4 marks obscure the text;
+    # total marks may not exceed twice the base count.
+    if marks > 8 and marks > 2 * bases:
+        return False
     return True
+
+
+def _region_ok(v):
+    """candidate8 (attack K07): one canonical region spelling.
+    Edge/double/NBSP whitespace and Latin uppercase split
+    discovery into distinct keys for one region, so only the
+    canonical form (single ASCII spaces, no edge space,
+    casefold-stable) is accepted."""
+    return _is_str(v, 1, 64) and _display_text_ok(v) \
+        and v == " ".join(v.split()) and v == v.casefold()
 
 
 def _is_hex(v, n):
@@ -2621,6 +2681,16 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
                 return str(_hm if _hm is not None else _hip)
             return str(target) in {_paired_key(h)
                                    for h in paired_hosts}
+        # candidate8 (attack K11): Python is_global marks
+        # site-local fec0::/10, documentation 3fff::/20 and
+        # ORCHIDv2 2001:20::/28 global; none is routable.
+        if target.version == 6 and any(
+                target in ipaddress.ip_network(_net) for _net in (
+                    "fec0::/10", "3fff::/20", "2001:20::/28",
+                    "2001::/23")):
+            # 2001::/23 exceptions that ARE global: 2001:1::1/128
+            # etc. are not peer destinations; fail closed.
+            return False
         if not target.is_global or target.is_link_local \
                 or target.is_multicast or target.is_unspecified:
             return False
@@ -2875,6 +2945,7 @@ def _read_bounded(path, limit):
 # for that case restore also probes the state-file flock (below).
 _LIVE_PHONE_LOCK = threading.Lock()
 _LIVE_PHONES = {}          # realpath(durable path) -> WeakSet[Phone]
+_LIVE_MEETING_POINTS = {}  # candidate8 (K14): same, MeetingPoint
 # candidate4 (attack E16): one in-process save lock per state path.
 # Two live instances on one path (twin flows are a supported shape)
 # must serialize their durable writes; the second then merges the
@@ -2994,6 +3065,35 @@ def _live_phone_owns(*paths):
                         and getattr(server, "alive", False):
                     return True
     return False
+
+
+def _register_live_meeting_point(point):
+    if getattr(point, "state_path", None):
+        with _LIVE_PHONE_LOCK:
+            _LIVE_MEETING_POINTS.setdefault(
+                os.path.realpath(point.state_path),
+                weakref.WeakSet()).add(point)
+
+
+def _unregister_live_meeting_point(point):
+    if getattr(point, "state_path", None):
+        with _LIVE_PHONE_LOCK:
+            key = os.path.realpath(point.state_path)
+            owners = _LIVE_MEETING_POINTS.get(key)
+            if owners is not None:
+                owners.discard(point)
+                if not owners:
+                    del _LIVE_MEETING_POINTS[key]
+
+
+def _live_meeting_point_owns(path):
+    if not path:
+        return False
+    with _LIVE_PHONE_LOCK:
+        owners = _LIVE_MEETING_POINTS.get(os.path.realpath(path))
+        return bool(owners) and any(
+            getattr(getattr(pt, "server", None), "alive", False)
+            for pt in list(owners))
 
 
 def _refuse_if_live_phone(state_path, outbox_path):
@@ -4175,9 +4275,9 @@ def _beacon_shape_ok(b, addr_mode="simulation", paired_hosts=()):
         if b["type"] != "beacon" or not _proto_ok(b["proto"]) \
                 or b["role"] not in ROLES:
             return False
-        if not _is_str(b["label"], 1, 64) or not _is_str(b["region"], 1, 64) \
+        if not _is_str(b["label"], 1, 64) \
                 or not _display_text_ok(b["label"]) \
-                or not _display_text_ok(b["region"]):
+                or not _region_ok(b["region"]):
             return False
         if not _valid_addr(b["addr"], min_port=1024,
                            addr_mode=addr_mode,
@@ -4248,7 +4348,7 @@ def make_beacon(phone, region, ttl=3600):
     server = getattr(phone, "server", None)
     if server is not None and not getattr(server, "alive", False):
         raise Down("phone stopped")
-    if not _is_str(region, 1, 64) or not _display_text_ok(region) \
+    if not _region_ok(region) \
             or not _is_int(ttl, 1, BEACON_MAX_TTL):
         raise ValueError("bad beacon params")
     # Reserve AND persist the sequence under the same state-file lock
@@ -4503,6 +4603,7 @@ class MeetingPoint:
             target=self._probe_loop, daemon=True,
             name="meeting-point-prober")
         self._probe_thread.start()
+        _register_live_meeting_point(self)
 
     def _parse_beacon_state(self, raw):
         """Validate one persisted beacon-state blob (shared by the
@@ -4528,6 +4629,16 @@ class MeetingPoint:
             if isinstance(data, dict) else None
         if not isinstance(beacons, dict):
             raise ValueError("bad beacon state")
+        # candidate8 (attack K10): side maps are pruned to the
+        # beacon table on every save, so a presence/first_seen
+        # map larger than the table cap is foreign bulk --
+        # refuse before MAC/claim scans spend seconds on it.
+        for _map_key in ("presence", "first_seen"):
+            _map = data.get(_map_key)
+            if _map is not None and (not isinstance(_map, dict)
+                                     or len(_map)
+                                     > MAX_MEETING_BEACONS):
+                raise ValueError("bad beacon state side map")
         _ver = data.get("version")
         if _ver is None:
             _ver = 0
@@ -4555,12 +4666,15 @@ class MeetingPoint:
                 if isinstance(kv[1], dict) else 0)
             if isinstance(b, dict) and b.get("peer_id") == pid
             and _is_int(b.get("expiry")) and b["expiry"] >= now]
-        # candidate7 (attack J17): never verify more candidates
-        # than can be kept, and (below) never spend unbounded
-        # startup time verifying a foreign file.
+        # candidate8 (attack K11): the cap is on KEPT beacons,
+        # not on candidates scanned -- truncating the seq-sorted
+        # candidate list at the cap let 1024 invalid high-seq
+        # beacons bury one valid low-seq beacon.  Scan in
+        # batches until the table fills, the list ends, or the
+        # foreign-verify deadline (J17) expires; truncation is
+        # degraded only when candidates remain unscanned.
         self._parse_had_beacons = bool(beacons)
-        self._parse_truncated = len(candidates) > MAX_MEETING_BEACONS
-        candidates = candidates[:MAX_MEETING_BEACONS]
+        self._parse_truncated = False
         kept = {}
         _mac_ok = False
         if self._beacon_state_mac_key and isinstance(data, dict) \
@@ -4570,43 +4684,32 @@ class MeetingPoint:
                 self._beacon_state_mac_key, canonical(_body),
                 hashlib.sha256).hexdigest()
             _mac_ok = hmac.compare_digest(_expect, data["mac"])
-        if candidates and _mac_ok:
-            # State this point itself wrote and MACed: shape,
-            # expiry and address policy still checked per
-            # beacon; the 512 signature verifies (each with
-            # its ~20ms floor) are replaced by one HMAC.
-            verdicts = [
-                _beacon_shape_ok(b, self.addr_mode,
-                                 self._paired_hosts)
-                for _pid, b in candidates]
-        elif candidates:
-            # candidate7 (J17): foreign (non-MAC) state gets a
-            # bounded verify budget in batches; a planted file
-            # of invalid-signature beacons cannot drain startup
-            # linearly with its size.  Truncation is degraded.
-            verdicts = []
-            _deadline = time.monotonic() + 2.0
-            with ThreadPoolExecutor(
-                    max_workers=min(32, len(candidates))) as pool:
-                for _i in range(0, len(candidates), 32):
-                    if _i and time.monotonic() > _deadline:
-                        self._parse_truncated = True
-                        verdicts.extend(
-                            [False] * (len(candidates) - _i))
-                        break
-                    verdicts.extend(pool.map(
+        _deadline = time.monotonic() + 2.0
+        _scanned = 0
+        while _scanned < len(candidates) \
+                and len(kept) < MAX_MEETING_BEACONS:
+            if _scanned and not _mac_ok \
+                    and time.monotonic() > _deadline:
+                break
+            _batch = candidates[_scanned:_scanned + 32]
+            _scanned += len(_batch)
+            if _mac_ok:
+                _verdicts = [
+                    _beacon_shape_ok(b, self.addr_mode,
+                                     self._paired_hosts)
+                    for _pid, b in _batch]
+            else:
+                with ThreadPoolExecutor(
+                        max_workers=min(32, len(_batch))) as pool:
+                    _verdicts = list(pool.map(
                         lambda item: beacon_ok(
                             item[1], self.addr_mode,
-                            self._paired_hosts),
-                        candidates[_i:_i + 32]))
-        else:
-            verdicts = []
-        if candidates:
-            for (pid, b), ok in zip(candidates, verdicts):
-                if ok:
+                            self._paired_hosts), _batch))
+            for (pid, b), ok in zip(_batch, _verdicts):
+                if ok and len(kept) < MAX_MEETING_BEACONS:
                     kept[pid] = _snapshot(b)
-                    if len(kept) >= MAX_MEETING_BEACONS:
-                        break
+        if _scanned < len(candidates):
+            self._parse_truncated = True
         # candidate6 (attack H6): first_seen/presence are this
         # point's own unsigned observations -- trusted ONLY
         # under a valid state MAC.  A foreign/forged file (MAC
@@ -4705,8 +4808,11 @@ class MeetingPoint:
         self._beacons_loaded_at = None
         self._degraded_anchor_ids = set()
         try:
-            with open(self.state_path, "rb") as fh:
-                raw = fh.read(MAX_STATE_BYTES + 1)
+            # candidate8 (attack K9): regular-file bounded read
+            # (O_NONBLOCK + fstat) -- a FIFO planted as primary
+            # or .bak must not hang startup forever.
+            raw = _read_bounded(self.state_path,
+                                MAX_MEETING_STATE_BYTES + 1)
         except FileNotFoundError:
             # candidate7 (attack J4): a missing primary with a
             # surviving .bak is not a first start -- fall
@@ -4753,10 +4859,38 @@ class MeetingPoint:
                              and self._parse_version_present))
             except _EXPECTED_ERRORS:
                 beacons = None
+            if beacons is not None:
+                # candidate8 (attack K4): primary/.bak filename
+                # swap serves the older MAC-valid table while
+                # the newer .bak is ignored.  A .bak newer than
+                # the primary is rollback evidence: degraded
+                # anchors only, never silent service.
+                try:
+                    _bak_data = _strict_json(_read_bounded(
+                        self.state_path + ".bak",
+                        MAX_MEETING_STATE_BYTES + 1))
+                    _bak_ver = _bak_data.get("version") \
+                        if isinstance(_bak_data, dict) else None
+                    _bak_mac_ok = isinstance(_bak_data, dict) \
+                        and isinstance(_bak_data.get("mac"), str) \
+                        and self._beacon_state_mac_key \
+                        and hmac.compare_digest(
+                            hmac.new(
+                                self._beacon_state_mac_key,
+                                canonical({k: v for k, v
+                                           in _bak_data.items()
+                                           if k != "mac"}),
+                                hashlib.sha256).hexdigest(),
+                            _bak_data["mac"])
+                    if _bak_mac_ok and _is_int(_bak_ver) \
+                            and _bak_ver > _loaded_version:
+                        _mac_bad = True
+                except _EXPECTED_ERRORS:
+                    pass
         if beacons is None:
             try:
-                with open(self.state_path + ".bak", "rb") as fh:
-                    raw_bak = fh.read(MAX_STATE_BYTES + 1)
+                raw_bak = _read_bounded(self.state_path + ".bak",
+                                        MAX_MEETING_STATE_BYTES + 1)
                 beacons, first_seen, presence, _loaded_version = \
                     self._parse_beacon_state(raw_bak)
                 _loaded_raw = raw_bak
@@ -5004,7 +5138,7 @@ class MeetingPoint:
                 _disk_raw = None
                 try:
                     with open(self.state_path, "rb") as _fh:
-                        _disk_raw = _fh.read(MAX_STATE_BYTES + 1)
+                        _disk_raw = _fh.read(MAX_MEETING_STATE_BYTES + 1)
                 except _EXPECTED_ERRORS:
                     _disk_raw = None
                 if _disk_raw is not None:
@@ -5766,6 +5900,7 @@ class MeetingPoint:
         # shutdown -- it only bounds the wait.
         self._probe_stop.set()
         self.server.stop()
+        _unregister_live_meeting_point(self)
         thread = self._probe_thread
         if thread is not None:
             thread.join(timeout=2)
@@ -6306,8 +6441,7 @@ class MeetingPoint:
                     return {"error": "state save failed"}
             return {"ok": True, "proto": PROTOCOL_VERSION}
         if cmd == "lookup" and set(msg) == {"cmd", "proto", "region"}:
-            if not _is_str(msg["region"], 1, 64) \
-                    or not _display_text_ok(msg["region"]):
+            if not _region_ok(msg["region"]):
                 return {"error": "bad region"}
             with self._lock:
                 if not self.server.alive:
@@ -6541,7 +6675,7 @@ def _parse_tombstone_raw(raw, key, allow_legacy=False):
     if len({v[1] for v in best}) > 1:
         return closed          # same generation, conflicting hashes
     gen, digest = best[0][0], best[0][1]
-    _anchor = max(pool, key=lambda v: (v[7], v[8]))
+    _anchor = max(pool, key=lambda v: (v[7], v[8], bool(v[9])))
     return (gen, digest, any(v[2] for v in pool if v[0] == gen),
             # v13.26-fix (D11b): clamp the returned clock anchor
             # (see the max_seen note above) -- a future value
@@ -6692,6 +6826,26 @@ class Phone:
             if outbox_path else outbox_path
         self.state_path = os.path.abspath(state_path) \
             if state_path else state_path
+        # candidate8 (attack K14): reverse alias of J9 -- a
+        # phone pointed at a meeting point's state_path (live
+        # point, or a beacon-shaped file) keeps its own .phone
+        # sidecar instead of writing over / loading beacon
+        # state as phone state.  Both identities survive.
+        if self.state_path and _live_meeting_point_owns(
+                self.state_path):
+            self.state_path = self.state_path + ".phone"
+        elif self.state_path and os.path.lexists(self.state_path):
+            try:
+                _existing = _strict_json(_read_bounded(
+                    self.state_path, MAX_STATE_BYTES))
+            except _EXPECTED_ERRORS:
+                _existing = None
+            if isinstance(_existing, dict) \
+                    and "beacons" in _existing \
+                    and "accepted" not in _existing \
+                    and "executed" not in _existing \
+                    and "generation" not in _existing:
+                self.state_path = self.state_path + ".phone"
         self._beacon_seq = 0
         # v13.23-fixC (round-4 M8(a)) + v13.25-fix (round-5 L8):
         # rotation cursor for the unknown-peer window in discover
@@ -8176,11 +8330,14 @@ class Phone:
             # did not) and is accepted; anything shorter, or a
             # different tail, fails closed.
             _tomb = self._read_tombstone()
-            if _tomb and len(_tomb) > 7 and _tomb[6] > 0:
+            if _tomb and len(_tomb) > 7 \
+                    and (_tomb[6] > 0 or _tomb[7]):
                 _n = len(_journal_macs)
-                _exact = _n == _tomb[6] and _journal_macs \
+                _anchored = _tomb[6] or 1
+                _exact = _n == _anchored and _journal_macs \
                     and _journal_macs[-1] == _tomb[7]
-                _lag = _n == _tomb[6] + 1 and len(_journal_macs) >= 2 \
+                _lag = _n == _anchored + 1 \
+                    and len(_journal_macs) >= 2 \
                     and _journal_macs[-2] == _tomb[7]
                 if not (_exact or _lag):
                     raise ValueError(
@@ -8254,7 +8411,12 @@ class Phone:
             fh.flush()
             os.fsync(fh.fileno())
             fh.seek(0)
-            _count = fh.read(MAX_SEEN_JOURNAL_BYTES + 1).count(b"\n")
+            # candidate8 (attack K19): count the whole journal,
+            # not a cap-sized prefix -- a lowered cap made the
+            # anchor count 0 and the pre-compaction journal
+            # swapped back in as current.
+            _count = fh.read(
+                os.fstat(fh.fileno()).st_size).count(b"\n")
             if not size:
                 # First creation: the directory entry itself must be
                 # durable before the blob/proof is returned, else
@@ -12189,7 +12351,7 @@ class Phone:
     def discover(self, points, region):
         if not self.server.alive:
             raise Down("phone stopped")
-        if not _is_str(region, 1, 64) or not _display_text_ok(region) \
+        if not _region_ok(region) \
                 or not isinstance(points, (list, tuple)) \
                 or len(points) > 16:
             raise ValueError("bad discover params")
@@ -14118,7 +14280,11 @@ class Phone:
         # outbox, not "no orders" -- fail closed like a missing
         # outbox.  Expired markers and records still held in
         # memory are not evidence of loss.
-        if self.state_path:
+        # candidate8 (attack K2): a marker whose record was
+        # substituted away (duplicate-of-last, same line count)
+        # is loss even while the record is still in memory --
+        # the in-memory copy must not mask the durable hole.
+        if self.state_path and only_nonce is None:
             _tomb = self._read_tombstone()
             if _tomb and _tomb[4]:
                 _now = now_s()
@@ -14127,8 +14293,7 @@ class Phone:
                     if isinstance(m, dict)
                     and _is_int(m.get("expiry"))
                     and m["expiry"] >= _now
-                    and n not in seen
-                    and n not in self._confirmed]
+                    and n not in seen]
                 if _missing:
                     raise ValueError(
                         "outbox rolled back: fail closed")
@@ -15465,6 +15630,17 @@ _NAME_CONFUSABLES = {
     "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
     "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
     "\u0396": "Z",
+    # candidate8 (attack K03): lunate sigma, latin alpha,
+    # Coptic/Armenian lookalikes, dotless i, script g.
+    "\u03f2": "c", "\u03c2": "c", "\u03c3": "o", "\u0251": "a", "\u2c9f": "o",
+    "\u0585": "o", "\u0131": "i", "\u0261": "g",
+    "\u2c81": "a", "\u2c83": "b", "\u2c85": "e",
+    "\u2c8b": "k", "\u2c8d": "m", "\u2c8f": "n",
+    "\u2ca3": "p", "\u2ca5": "c", "\u2ca7": "t",
+    "\u2ca9": "y", "\u2cab": "x", "\u0561": "a",
+    "\u0565": "e", "\u0578": "n", "\u057d": "u",
+    "\u057f": "t", "\u0581": "g", "\u04d5": "a",
+    "\u0454": "e", "\u0457": "i", "\u0501": "d",
 }
 
 
@@ -15492,8 +15668,22 @@ def _item_name_key(name):
         ch = _fold.get(ch, ch)
         if unicodedata.category(ch) == "Nd":
             ch = str(unicodedata.digit(ch))
+        # candidate8 (attack K05): punctuation/symbols are
+        # separators in the key -- "كيك."/"«كيك»" and
+        # chicken-burger/chicken_burger/chicken burger are
+        # one reading at one price.
+        if unicodedata.category(ch)[0] in "PS":
+            ch = " "
         out.append(ch)
-    return " ".join("".join(out).split())
+    words = "".join(out).split()
+    # candidate8 (attack K06): definite article ال and
+    # digit-unit spacing do not mint a second price
+    # (الكيك/كيك, 500 g/500g, 500 مل/500مل).
+    words = [w[2:] if len(w) >= 5 and w.startswith("\u0627\u0644")
+             else w for w in words]
+    key = " ".join(words)
+    key = re.sub(r"(\d) (?=[^\d\s])", r"\1", key)
+    return key
 
 
 def _items_subtotal(items):
@@ -15699,10 +15889,19 @@ def _valid_order(order, restaurant_pub=None, customer_pub=None,
                 or (not allow_legacy and (
                     not _display_text_ok(order["address"])))):
             return False
+        # candidate8 (attack K08): crid is an idempotency key;
+        # trailing space / uppercase / en-dash spellings must
+        # not mint a second key for one request.  Canonical
+        # form only (legacy durable orders keep loading).
+        # Case stays significant (gate crids are mixed-case);
+        # space/en-dash/invisible spellings are refused.
         if "client_request_id" in order and (
                 not _is_str(order["client_request_id"], 1, 64)
-                or (not allow_legacy and not _display_text_ok(
-                    order["client_request_id"]))):
+                or (not allow_legacy and (
+                    not _display_text_ok(order["client_request_id"])
+                    or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*",
+                                    order["client_request_id"])
+                    is None))):
             return False
         if "customer_pub" in order:
             pub_from_b64(order["customer_pub"])
