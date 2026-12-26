@@ -419,6 +419,37 @@ _LOOKUP_LANE_BURST = 60.0
 _LOOKUP_LANE_PER_SEC = 60.0
 _LOOKUP_LANE_GLOBAL_BURST = 60.0
 _LOOKUP_LANE_GLOBAL_PER_SEC = 60.0
+# candidate24-fix-c (attack c23-r3 AC14): fetch gets its
+# own per-group lanes, never the shared per-group/global
+# buckets store/commit/proof/challenge/lookup need.  A
+# garbage fetch flood (bad shape or bad signature,
+# ~400-675 rpc/s across 4 targets in the probe) drained
+# the shared buckets (refill 20/s group, 60/s global)
+# before the handler ever saw it, so honest orders
+# sharing the group measured 0-1/4 ACCEPTED.  Now a
+# fetch is charged only to a fetch lane: the normal
+# lane (burst 30, refill 5/s per group; burst 60,
+# refill 10/s per server) bounds handler CPU for
+# unknown-order/wrong-party/malformed fetches, and a
+# priority lane (burst 30, refill 10/s per group;
+# burst 60, refill 20/s per server) is reserved for a
+# well-formed fetch naming an order this phone holds
+# and one of its two party pubs (see
+# Phone._fetch_priority -- a cheap dict lookup, no
+# signature verify spent on admission).  The lanes
+# only decide admission; _fetch still verifies the
+# signature and authorization unchanged, so a flood
+# mimicking a known order_id+party pub can at most
+# drain the priority lane at its refill, never the
+# shared buckets or the normal fetch lane.
+_FETCH_LANE_BURST = 30.0
+_FETCH_LANE_PER_SEC = 5.0
+_FETCH_LANE_GLOBAL_BURST = 60.0
+_FETCH_LANE_GLOBAL_PER_SEC = 10.0
+_FETCH_PRIORITY_BURST = 30.0
+_FETCH_PRIORITY_PER_SEC = 10.0
+_FETCH_PRIORITY_GLOBAL_BURST = 60.0
+_FETCH_PRIORITY_GLOBAL_PER_SEC = 20.0
 # M345-fix-M4: how many named-role (non-peer) beacons a lookup
 # window always carries, by seniority, even when the table is
 # crowded with peers.  Named endpoints are the scarce ones a
@@ -2917,7 +2948,50 @@ def _address_ok(v):
     # is not a fee address either; named/hyphenated
     # spellings the gate uses (near-street,
     # secret-address-xyz) stay valid.
-    _words = v.split()
+    # candidate24-fix-c (attack c23-r1 AC13/AC14): a
+    # component separator -- Arabic comma, a standalone
+    # hyphen, or a dot trailing a component token (or
+    # standalone) -- and the dotted abbreviations
+    # ش./ع./د. are the same fee address as the plain
+    # spelling (شارع 10، عماره 5، دور 3 / ش. الجمهوريه
+    # 10 ع. 5 د. 3): accepted here, folded to the plain
+    # key in _address_fold_key.  Only between components:
+    # a leading/trailing/doubled separator stays
+    # refused, as does every other punctuation mark.
+    # ع./د. stand only before a digit token and ش. only
+    # before a name/number token; the bare undotted
+    # ع/د abbreviations stay refused below.
+    _raw_words = v.split()
+    _words = []
+    for _i, _w in enumerate(_raw_words):
+        if _w in ("،", "-", "."):
+            if _i == 0 or _i + 1 >= len(_raw_words) \
+                    or _raw_words[_i - 1] in ("،", "-", ".") \
+                    or _raw_words[_i + 1] in ("،", "-", "."):
+                return False
+            continue
+        if _w in ("ش.", "ع.", "د."):
+            if _i + 1 >= len(_raw_words):
+                return False
+            _nxt = _raw_words[_i + 1]
+            if _nxt in ("،", "-", "."):
+                return False
+            if _w == "د." and not _nxt.rstrip("،.").isdigit():
+                return False
+            if _w == "ع." and not re.fullmatch(
+                    r"\d{1,4}(?:[\u0621-\u064a]|/\d{1,4})?",
+                    _nxt.rstrip("،.")):
+                return False
+            _words.append({"ش.": "ش", "ع.": "عماره",
+                           "د.": "دور"}[_w])
+            continue
+        if len(_w) > 1 and _w[-1] in "،.":
+            if _i + 1 >= len(_raw_words):
+                return False
+            _w = _w[:-1]
+            if not _w or _w[-1] in "،.-":
+                return False
+        _words.append(_w)
     _ordinals = {
         "\u0627\u0644\u0627\u0648\u0644", "\u0627\u0644\u062b\u0627\u0646\u064a",
         "\u0627\u0644\u062b\u0627\u0644\u062b", "\u0627\u0644\u0631\u0627\u0628\u0639",
@@ -3061,8 +3135,21 @@ def _address_ok(v):
         return False
     if any(re.fullmatch(r"\d{5,}", w) for w in _words):
         return False
+    # candidate24-fix-c (attack c23-r1 AC15): the
+    # Egyptian duplicate-building spellings عماره 5أ /
+    # عماره 12ب / عماره 3/1 are عماره 5 مكرر -- accepted
+    # only as the building component's number (after
+    # عماره/عمارة, incl. ع. normalized above) and
+    # folded to the مكرر key in _address_fold_key.  A
+    # letter/slash suffix anywhere else (شقه 5ب, شارع
+    # 10أ, مدخل forms) stays refused as before, and a
+    # 5+-digit part stays a postal affix, not a number.
     if any(re.fullmatch(r"\d+[a-zA-Z\u0621-\u064a]", w)
-           for w in _words):
+           and not (_i > 0 and _words[_i - 1] in
+                    ("عماره", "عمارة")
+                    and re.fullmatch(
+                        r"\d{1,4}[\u0621-\u064a]", w))
+           for _i, w in enumerate(_words)):
         return False
     if any(_words[_i] in ("مدخل", "entrance")
            and re.fullmatch(r"[a-zA-Z\u0621-\u064a]",
@@ -3100,7 +3187,17 @@ def _address_ok(v):
     # candidate22 (massive attack): شارع. is the
     # street abbreviation with its dot; the fold
     # key binds it to شارع.
-    _vp = v.replace("شارع. ", "شارع ")
+    # candidate24-fix-c (AC13/AC14/AC15): judge the
+    # remaining punctuation on the normalized words
+    # above (separators and dotted abbreviations
+    # already folded away); the one slash that stands
+    # is the building duplicate عماره 3/1.
+    _vp = " ".join(
+        _w.replace("/", " ") if _i > 0
+        and _words[_i - 1] in ("عماره", "عمارة")
+        and re.fullmatch(r"\d{1,4}/\d{1,4}", _w) else _w
+        for _i, _w in enumerate(_words))
+    _vp = _vp.replace("شارع. ", "شارع ")
     for _i, ch in enumerate(_vp):
         if unicodedata.category(ch)[0] in "PS":
             if ch != "-" or _i == 0 or _i + 1 >= len(_vp) \
@@ -3121,6 +3218,18 @@ def _address_fold_key(v):
     if type(v) is not str:
         return ""
     v = _orthography_fold(unicodedata.normalize("NFKC", v))
+    # candidate24-fix-c (attack c23-r1 AC14/AC15): the
+    # dotted abbreviations ش./ع./د. fold to the full
+    # nouns (the bare undotted ع/د do not -- the gate
+    # refuses them), and the building duplicate slash
+    # عماره 3/1 folds to عماره 3 مكرر before punctuation
+    # is blanked below.  AC13 separators (، / - / .)
+    # already blank to spaces in the loop below.
+    v = re.sub(r"(?<!\S)ش\.(?=\s|$)", "شارع", v)
+    v = re.sub(r"(?<!\S)ع\.(?=\s|$)", "عماره", v)
+    v = re.sub(r"(?<!\S)د\.(?=\s|$)", "دور", v)
+    v = re.sub(r"(عماره\s+)(\d{1,4})/\d{1,4}(?=\s|$)",
+               r"\g<1>\g<2> مكرر", v)
     out = []
     for ch in v.casefold():
         if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
@@ -3167,6 +3276,19 @@ def _address_fold_key(v):
     _words = [w for _i, w in enumerate(_words)
               if not (w == "رقم" and _i + 1 < len(_words)
                       and _words[_i + 1].isdigit())]
+    # candidate24-fix-c (attack c23-r1 AC15): the
+    # building duplicate letter suffix (عماره 5أ /
+    # عماره 12ب, split to number + letter above) folds
+    # to the مكرر marker, one key with عماره 5 مكرر and
+    # عماره 3/1.  Only after the building noun + its
+    # number; a letter suffix elsewhere keeps its key.
+    for _i in range(len(_words) - 2):
+        if _words[_i] == "عماره" \
+                and _words[_i + 1].isdigit() \
+                and len(_words[_i + 1]) <= 4 \
+                and re.fullmatch(r"[\u0621-\u064a]",
+                                 _words[_i + 2]):
+            _words[_i + 2] = "مكرر"
     # candidate23-fix-c (attack c22-r1 AB14): sort the
     # address components (generic noun + its name/number
     # tokens) into canonical rank order, so a permuted
@@ -3682,7 +3804,13 @@ def _valid_addr(addr, min_port=1, addr_mode="simulation",
             1524, 1723, 1812, 2049, 2121, 3128, 3260,
             3268, 3269, 3636, 3690, 4444, 4500, 4567,
             5355, 5500, 5631, 5800, 5985, 5986, 6000,
-            7070, 10000, 27015, 32400):
+            7070, 10000, 27015, 32400,
+            # candidate24-fix-A (attack c23 AC18):
+            # AI/vector/observability/gRPC service
+            # ports (Ollama/Qdrant/Milvus/gRPC/OTLP/
+            # Jaeger) join the production list; 8080
+            # and the F20 witness 9000 stay open.
+            11434, 6333, 19530, 50051, 4317, 16686):
         # candidate16 (attack S16): Cassandra/CouchDB/
         # Neo4j/InfluxDB/Prometheus/ZooKeeper and kin
         # join the R15 service-port list (a list, so
@@ -4042,7 +4170,19 @@ def _strict_json(raw: bytes):
         # errors in json.loads and never reach here.)
         if text == "-0":
             raise ValueError("non-canonical integer")
-        return int(text)
+        # candidate24-fix-A (attack c23 AC10): the wire
+        # integer range is canonical's signed-64 range
+        # [-(2**63), 2**63) -- 2**63 and -(2**63)-1
+        # parsed here but canonical refused them, a
+        # parser differential.  The digit-length guard
+        # runs before int() so an absurd-length literal
+        # is refused without a big-int conversion.
+        if len(text) > 20:
+            raise ValueError("integer out of range")
+        value = int(text)
+        if not (-(2 ** 63) <= value < 2 ** 63):
+            raise ValueError("integer out of range")
+        return value
     # candidate4 (attack E4): wire/state JSON is UTF-8 only.  Passing
     # bytes to json.loads lets it sniff UTF-16/32 and strip BOMs -- a
     # parser differential in a function named strict.  Decode UTF-8
@@ -4075,6 +4215,30 @@ def _strict_json(raw: bytes):
             if type(_o) is str:
                 if any("\ud800" <= _c <= "\udfff" for _c in _o):
                     raise ValueError("json lone surrogate")
+            elif type(_o) is list:
+                _stack.extend(_o)
+            elif type(_o) is dict:
+                _stack.extend(_o.keys())
+                _stack.extend(_o.values())
+    # candidate24-fix-A (attack c23 AC11): an escaped
+    # control character (\u0000 in a key, \u0001/\u001f
+    # in a value) parsed into a string no display gate
+    # would accept (Cc, incl. the short escapes
+    # \b\f\n\r\t and DEL) -- refuse every C0/DEL
+    # character in any parsed key or value.  Raw C0
+    # inside a string is already a grammar error in
+    # json.loads; only an escape (or a raw DEL byte)
+    # can mint one, so the walk runs only then, and a
+    # literal backslash-u/backslash-n text value --
+    # whose parsed form carries no control character --
+    # still parses.
+    if b"\\" in _raw or b"\x7f" in _raw:
+        _stack = [_parsed]
+        while _stack:
+            _o = _stack.pop()
+            if type(_o) is str:
+                if any(_c < "\x20" or _c == "\x7f" for _c in _o):
+                    raise ValueError("json control character")
             elif type(_o) is list:
                 _stack.extend(_o)
             elif type(_o) is dict:
@@ -4763,6 +4927,14 @@ class _Server:
         self._lookup_lane_rate = {}        # host group -> [tokens, ts]
         self._lookup_lane_global = [float(_LOOKUP_LANE_GLOBAL_BURST),
                                     time.monotonic()]
+        # candidate24-fix-c (attack c23-r3 AC14): fetch
+        # lanes (see _fetch_lane_allow / _FETCH_LANE_*).
+        self._fetch_lane_rate = {}         # host group -> [tokens, ts]
+        self._fetch_lane_global = [float(_FETCH_LANE_GLOBAL_BURST),
+                                   time.monotonic()]
+        self._fetch_priority_rate = {}     # host group -> [tokens, ts]
+        self._fetch_priority_global = [
+            float(_FETCH_PRIORITY_GLOBAL_BURST), time.monotonic()]
         # v13.29-fix-A (round-10 R9-A6): per-group denial windows
         # for the lottery (see _lottery_allow): group ->
         # [window_start_monotonic, denials_in_this_1s_window].
@@ -5061,6 +5233,67 @@ class _Server:
                     return False
                 entry[0] = tokens - 1.0
                 self._lookup_lane_global[0] = gtokens - 1.0
+                return True
+        except _EXPECTED_ERRORS:
+            return False
+
+    def _fetch_lane_allow(self, group, priority=False):
+        """candidate24-fix-c (attack c23-r3 AC14): charge a
+        fetch to its own per-group + per-server lane
+        instead of the shared buckets (see the
+        _FETCH_LANE_* constants).  `priority` selects the
+        reserved lane for a fetch naming a stored order
+        and a party pub; everything else (malformed,
+        unknown order, wrong party) draws on the normal
+        lane.  A denied lane costs no token in either
+        bucket.  Bounded memory like _lookup_lane_allow.
+        Never raises."""
+        try:
+            if priority:
+                rates = self._fetch_priority_rate
+                burst, per_sec = (_FETCH_PRIORITY_BURST,
+                                  _FETCH_PRIORITY_PER_SEC)
+                gburst, gper_sec = (
+                    _FETCH_PRIORITY_GLOBAL_BURST,
+                    _FETCH_PRIORITY_GLOBAL_PER_SEC)
+                gname = "_fetch_priority_global"
+            else:
+                rates = self._fetch_lane_rate
+                burst, per_sec = (_FETCH_LANE_BURST,
+                                  _FETCH_LANE_PER_SEC)
+                gburst, gper_sec = (_FETCH_LANE_GLOBAL_BURST,
+                                    _FETCH_LANE_GLOBAL_PER_SEC)
+                gname = "_fetch_lane_global"
+            now = time.monotonic()
+            with self._conns_lock:
+                entry = rates.get(group)
+                if entry is None:
+                    if len(rates) >= MAX_RATE_IPS:
+                        idle = [k for k, v in rates.items()
+                                if v[0] + (now - v[1]) * per_sec
+                                >= burst]
+                        if not idle:
+                            return False
+                        rates.pop(idle[0])
+                    entry = [float(burst), now]
+                    rates[group] = entry
+                tokens = min(float(burst),
+                             entry[0] + (now - entry[1]) * per_sec)
+                entry[1] = now
+                if tokens < 1.0:
+                    entry[0] = tokens
+                    return False
+                gentry = getattr(self, gname)
+                gtokens = min(float(gburst),
+                              gentry[0]
+                              + (now - gentry[1]) * gper_sec)
+                gentry[1] = now
+                if gtokens < 1.0:
+                    gentry[0] = gtokens
+                    entry[0] = tokens
+                    return False
+                entry[0] = tokens - 1.0
+                gentry[0] = gtokens - 1.0
                 return True
         except _EXPECTED_ERRORS:
             return False
@@ -5442,7 +5675,32 @@ class _Server:
                     _is_newcomer = bool(_ncheck(msg))
             except _EXPECTED_ERRORS:
                 _is_newcomer = False
-            if _is_newcomer and self._newcomer_allow(ip):
+            if msg.get("cmd") == "fetch":
+                # candidate24-fix-c (attack c23-r3 AC14):
+                # fetch never spends the shared buckets --
+                # a garbage fetch flood drained them and
+                # starved honest store/commit/proof in the
+                # same group (0-1/4 ACCEPTED).  It draws
+                # only on its per-group fetch lane, or the
+                # priority lane when the handler hook says
+                # it names a stored order and a party pub
+                # (cheap, no verify; _fetch still verifies
+                # before answering).  A handler without
+                # the hook (meeting point) gets the normal
+                # lane.  Denied fetch gets the busy reply
+                # below; the lottery never admits fetch.
+                _fetch_prio = False
+                try:
+                    _fcheck = getattr(_hself, "_fetch_priority",
+                                      None) \
+                        if _hself is not None else None
+                    if _fcheck is not None:
+                        _fetch_prio = bool(_fcheck(msg))
+                except _EXPECTED_ERRORS:
+                    _fetch_prio = False
+                _rate_denied = not self._fetch_lane_allow(
+                    ip, priority=_fetch_prio)
+            elif _is_newcomer and self._newcomer_allow(ip):
                 _rate_denied = False
             elif isinstance(msg, dict) and msg.get("cmd") == "lookup" \
                     and _ncheck is not None:
@@ -11296,6 +11554,54 @@ class Phone:
                        "pub": self.key.pub_b64, "addr": list(self.addr)}
             return {"proto": PROTOCOL_VERSION,
                     "receipt": {**receipt, "sig": sign_body(self.key, receipt)}}
+
+    def _fetch_priority(self, msg):
+        """candidate24-fix-c (attack c23-r3 AC14): cheap
+        admission priority for _Server._serve -- True only
+        for a well-formed fetch (same shape/freshness
+        checks _fetch makes before verifying) naming an
+        order this phone currently holds in memory and
+        one of that order's two party pubs.  No signature
+        verify, no state refresh, no lock: admission only,
+        _fetch still verifies signature, authorization
+        and replay before answering, so a mimicked
+        order_id+pub earns at most priority-lane
+        admission at its bounded refill.  A fetch whose
+        record is not in memory (another instance stored
+        it) simply draws on the normal fetch lane.
+        Never raises."""
+        try:
+            if not isinstance(msg, dict) \
+                    or set(msg) not in (
+                        {"cmd", "proto", "order_id", "ts", "req",
+                         "pub", "sig"},
+                        {"cmd", "proto", "order_id", "ts", "req",
+                         "pub", "sig", "peer_id"}):
+                return False
+            if not _proto_ok(msg.get("proto")):
+                return False
+            if msg.get("peer_id", self.peer_id) != self.peer_id \
+                    or ("peer_id" not in msg
+                        and not self.legacy_migration):
+                return False
+            if not _is_str(msg["order_id"], 1, 64) \
+                    or not _is_int(msg["ts"]) \
+                    or not (_is_hex(msg["req"], 16)
+                            or _is_hex(msg["req"], 32)) \
+                    or abs(msg["ts"] - now_s()) > CLOCK_SKEW \
+                    or not _is_str(msg["pub"], 1, 128) \
+                    or not _is_str(msg["sig"], 1, 256):
+                return False
+            rec = self.stored.get(msg["order_id"])
+            if not isinstance(rec, dict):
+                return False
+            if not _is_int(rec.get("expiry")) \
+                    or rec["expiry"] < now_s():
+                return False
+            return msg["pub"] in (rec.get("customer_pub"),
+                                  rec.get("restaurant_pub"))
+        except _EXPECTED_ERRORS:
+            return False
 
     def _fetch(self, msg):
         if set(msg) not in ({"cmd", "proto", "order_id", "ts", "req",
@@ -19352,7 +19658,36 @@ def _item_name_key(name):
         "بلديه": "بلدي", "local": "بلدي",
         "محلي": "بلدي", "مخصوصه": "مخصوص",
         "special": "مخصوص", "سبيشل": "مخصوص",
-        "صحي": "لايت", "healthy": "لايت"}
+        "صحي": "لايت", "healthy": "لايت",
+        # candidate24-fix-b (attack AC01-AC06):
+        # Levantine vegetables (بندوره/طماطم,
+        # بتنجان/باذنجان, كوسا/كوسه), Egyptian meats
+        # (سدق/سجق, بمبار/ممبار, اسكندرانيه =
+        # اسكندراني above), drinks (قهوه تركيه =
+        # تركي above, شاي مغلي = شاي كشري above),
+        # sizes (دبل/مزدوج, تربل/ثلاثي, للعائله =
+        # عائلي), doneness (نص سوا/نصف تسويه,
+        # مستوي/ناضج, ستيك ويل دن/steak well done)
+        # and payment words (كاش/نقدي, فيزا/كارت,
+        # عربون/مقدم) are one menu reading in this
+        # ONE synonym map.  Two phrases carry an
+        # extra token (عصير قصب السكر, ناضج تماما):
+        # قصب folds to the سكر it already names and
+        # تماما to the ناضج it intensifies, so the
+        # repeated-token fold absorbs the extra
+        # word -- the declared price is that bare
+        # قصب/تماما share those readings.
+        "بندوره": "طماطم", "بتنجان": "باذنجان",
+        "كوسا": "كوسه", "سدق": "سجق",
+        "بمبار": "ممبار", "اسكندرانيه": "اسكندريه",
+        "قصب": "سكر", "تركيه": "تركيا",
+        "مغلي": "koshari", "دبل": "مزدوج",
+        "تربل": "ثلاثي", "للعاءله": "عاءلي",
+        "سوا": "تسويه", "مستوي": "ناضج",
+        "تماما": "ناضج", "ستيك": "steak",
+        "ويل": "well", "دن": "done",
+        "كاش": "نقدي", "فيزا": "كارت",
+        "عربون": "مقدم"}
     # candidate23-fix-b (attack AB06): a doubled
     # letter (exactly two, كييك/عصيير/برجرر) is the
     # single-letter reading ONLY when collapsing it
