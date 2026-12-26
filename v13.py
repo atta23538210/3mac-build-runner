@@ -2864,6 +2864,38 @@ def _canonical_text_ok(v):
                     and ch not in "0123456789" for ch in v)
 
 
+def _address_reorder(words):
+    """hardening-addr (AB14): generic-noun components
+    in canonical rank order (مدينه < منطقه < حي <
+    ميدان < شارع < عماره < دور < شقه); words before
+    the first generic noun keep their place, and a
+    noun carries the words that follow it (street
+    name/number) with it.  Stable, so an already
+    canonical address is returned unchanged."""
+    _rank = {"مدينه": 0, "city": 0, "منطقه": 1,
+             "district": 1, "حي": 2, "قريه": 2,
+             "ميدان": 3, "square": 3, "شارع": 4,
+             "street": 4, "st": 4, "ش": 4, "طريق": 4,
+             "عماره": 5, "عمارة": 5, "برج": 5,
+             "مبنى": 5, "مبني": 5, "عقار": 5,
+             "منزل": 5, "بيت": 5, "building": 5,
+             "house": 5, "home": 5, "دور": 6,
+             "الدور": 6, "طابق": 6, "floor": 6,
+             "شقه": 7, "شقة": 7, "الشقه": 7,
+             "وحده": 7, "وحدة": 7,
+             "apartment": 7, "flat": 7}
+    _segments = []
+    for _w in words:
+        if _w.lower() in _rank:
+            _segments.append((_rank[_w.lower()], [_w]))
+        elif _segments:
+            _segments[-1][1].append(_w)
+        else:
+            _segments.append((-1, [_w]))
+    _segments.sort(key=lambda _seg: _seg[0])
+    return [_w for _r, _seg in _segments for _w in _seg]
+
+
 def _address_ok(v):
     """candidate12-r2 (attack P11): one canonical fee
     address.  On top of display/whitespace/orthography
@@ -2885,6 +2917,31 @@ def _address_ok(v):
     # binds both spellings to one key.  The street
     # abbreviation ش likewise stands and folds to
     # شارع in the key.
+    # hardening-addr (AB13/AB14/AB15): an honest
+    # spelling variant -- Arabic-Indic digits
+    # (١٠ for 10), the رقم filler before a number,
+    # or generic-noun components out of canonical
+    # order (عماره 5 شارع 10) -- is the same fee
+    # address, not a refused one.  Judge the
+    # canonicalised spelling by every rule below
+    # (a refused token, leading zero or postal
+    # affix in the variant still refuses), and
+    # _address_fold_key binds both spellings to
+    # one key.  Display/whitespace rules judge
+    # the original spelling.
+    if _is_str(v, 1, 512):
+        _variant = " ".join(_address_reorder([
+            _w for _w in "".join(
+                str(unicodedata.digit(_ch))
+                if unicodedata.category(_ch) == "Nd"
+                else _ch for _ch in v).split()
+            if _w not in ("رقم",)
+            and _w.lower() not in ("no", "number",
+                                   "num")]))
+        if _variant != v:
+            return (_display_text_ok(v)
+                    and _canonical_ws_ok(v)
+                    and _address_ok(_variant))
     if not (_is_str(v, 1, 512) and _display_text_ok(v)
             and _canonical_ws_ok(v)
             and _canonical_text_ok(
@@ -3127,6 +3184,14 @@ def _address_fold_key(v):
     _words = [_form.get(_relation.get(w, w),
                         _relation.get(w, w))
               for w in "".join(out).split()]
+    # hardening-addr (AB14/AB15): the رقم filler
+    # drops and generic-noun components take
+    # canonical rank order, so every honest
+    # spelling _address_ok accepts binds to the
+    # one canonical key (AB13 digits fold above).
+    _words = _address_reorder(
+        [w for w in _words
+         if w not in ("رقم", "no", "number", "num")])
     _joined = " ".join(_words)
     for _phrase, _canon in (("لاصق في", "بجوار"),
                             ("بالقرب من", "قرب"),
