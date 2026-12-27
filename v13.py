@@ -8261,8 +8261,9 @@ class Phone:
         # Handover codes (pickup/delivery): (kind, order_id) ->
         # {salt, code_hash, driver_id, expiry, attempts, used}.
         # Only a salted hash is kept, never the code itself.
-        # In-memory by design: a restart drops live codes and the
-        # issuer re-issues; nothing here touches durable state.
+        # Persisted in the same durable state as the orders
+        # (handover_codes in the state file), so killing and
+        # reopening the app does not orphan a live code.
         self._handover_codes = {}
         self.orders_received = []
         self._orders_customer = []  # parallel to orders_received
@@ -8749,6 +8750,7 @@ class Phone:
                                          # seen sets.
                                          "seen_fetch_quarantine",
                                          "seen_proof_quarantine",
+                                         "handover_codes",
                                          "role"} \
                     or ("role" in data
                         and data["role"] != self.role) \
@@ -8830,6 +8832,30 @@ class Phone:
                     _is_hex(qid, 32) and _is_int(exp)
                     for qid, exp in consumed_in.items()):
                 raise ValueError("corrupt consumed quotes")
+            # Handover codes: salted hash only, never the code.
+            handover_in = data.get("handover_codes", [])
+            if not isinstance(handover_in, list) \
+                    or len(handover_in) > 10000:
+                raise ValueError("corrupt handover codes")
+            handover_codes = {}
+            for _h in handover_in:
+                if not isinstance(_h, dict) or set(_h) != {
+                        "kind", "order_id", "salt", "code_hash",
+                        "driver_id", "expiry", "attempts", "used"} \
+                        or _h["kind"] not in ("pickup", "delivery") \
+                        or not _is_str(_h["order_id"], 1, 128) \
+                        or not _is_hex(_h["salt"], 32) \
+                        or not _is_hex(_h["code_hash"], 64) \
+                        or not _is_str(_h["driver_id"], 1, 128) \
+                        or not _is_int(_h["expiry"], 0, 2 ** 53) \
+                        or not _is_int(_h["attempts"], 0, 1000000) \
+                        or not isinstance(_h["used"], bool):
+                    raise ValueError("corrupt handover codes")
+                handover_codes[(_h["kind"], _h["order_id"])] = {
+                    "salt": _h["salt"], "code_hash": _h["code_hash"],
+                    "driver_id": _h["driver_id"],
+                    "expiry": _h["expiry"],
+                    "attempts": _h["attempts"], "used": _h["used"]}
             if len(revisions_in) > MAX_CLIENT_REVISIONS \
                     or len(accepted_in) > MAX_ACCEPTED \
                     or len(orders_in) > MAX_ACCEPTED \
@@ -9462,6 +9488,7 @@ class Phone:
             self.accepted = accepted
             self._executed = executed
             self._consumed_quotes = dict(consumed_in)
+            self._handover_codes = handover_codes
             # retention cap also on load: an old state file with
             # more decrypted orders keeps only the most recent
             self.orders_received = orders[-MAX_ORDERS_RETAINED:]
@@ -10326,6 +10353,7 @@ class Phone:
             "executed": dict(self._executed),
             "executed_pending": list(self._executed_pending),
             "consumed": dict(self._consumed_quotes),
+            "handover": copy.deepcopy(self._handover_codes),
             "orders": copy.deepcopy(self.orders_received),
             "orders_customer": list(self._orders_customer),
             "revisions": copy.deepcopy(self.client_revisions),
@@ -10378,6 +10406,17 @@ class Phone:
         self._confirmed_markers = union_loaded_wins(
             self._confirmed_markers, local["confirmed"],
             MAX_CONFIRMED_CACHE)
+        _handover = dict(local["handover"])
+        for _k, _e in self._handover_codes.items():
+            _old = _handover.get(_k)
+            if _old is None or (_old["code_hash"] != _e["code_hash"]
+                                and _e["expiry"] >= _old["expiry"]):
+                _handover[_k] = _e
+            else:
+                _old["attempts"] = max(_old["attempts"],
+                                       _e["attempts"])
+                _old["used"] = _old["used"] or _e["used"]
+        self._handover_codes = _handover
         self._consumed_quotes = union_max(
             self._consumed_quotes, local["consumed"])
         self._seen_fetch = union_max(
@@ -10605,6 +10644,18 @@ class Phone:
                     self._executed_sidecar_sha,
                     self._executed_sidecar_records),
                 "consumed_quotes": self._consumed_quotes,
+                # Handover code hashes (salted, never the code)
+                # ride the same durable state as the orders, so
+                # an Android background kill cannot orphan a
+                # code the driver is already holding.
+                "handover_codes": [
+                    {"kind": k[0], "order_id": k[1],
+                     "salt": e["salt"], "code_hash": e["code_hash"],
+                     "driver_id": e["driver_id"],
+                     "expiry": e["expiry"],
+                     "attempts": e["attempts"], "used": e["used"]}
+                    for k, e in sorted(self._handover_codes.items())
+                    if e["expiry"] >= now_s() - 86400][-10000:],
                 "orders": self.orders_received,
                 "orders_customer": self._orders_customer,
                 "stored": self.stored,
@@ -15972,6 +16023,20 @@ class Phone:
     _HANDOVER_MAX_ATTEMPTS = 5
     _HANDOVER_MAX_TTL = 86400
 
+    def _persist_handover(self):
+        """Durable-save the handover hashes with the orders.
+        Caller holds _lock.  False = fail closed: the caller
+        must not hand out / accept a code whose hash, attempt
+        count, or used flag is not on disk, or an app kill
+        would resurrect it."""
+        if not self.state_path:
+            return True
+        try:
+            self._save_state()
+        except Exception:
+            return False
+        return True
+
     def _issue_handover(self, kind, order_id, driver_id, ttl):
         want_role = "restaurant" if kind == "pickup" else "customer"
         if self.role != want_role:
@@ -15992,10 +16057,18 @@ class Phone:
             # Re-issuing replaces any prior code for this order:
             # the old code stops working the moment a new one is
             # minted, so a leaked code can be revoked by re-issue.
+            _prior = self._handover_codes.get((kind, order_id))
             self._handover_codes[(kind, order_id)] = {
                 "salt": salt, "code_hash": code_hash,
                 "driver_id": driver_id, "expiry": expiry,
                 "attempts": 0, "used": False}
+            if not self._persist_handover():
+                if _prior is None:
+                    self._handover_codes.pop((kind, order_id), None)
+                else:
+                    self._handover_codes[(kind, order_id)] = _prior
+                return {"state": "REFUSED",
+                        "reason": "handover persistence failed"}
         body = {"type": "handover_code", "proto": PROTOCOL_VERSION,
                 "kind": kind, "order_id": order_id,
                 "driver_id": driver_id, "issuer_id": self.peer_id,
@@ -16063,6 +16136,9 @@ class Phone:
                     or not hmac.compare_digest(expect,
                                                entry["code_hash"]):
                 entry["attempts"] += 1
+                if not self._persist_handover():
+                    return {"state": "REFUSED",
+                            "reason": "handover persistence failed"}
                 locked = entry["attempts"] >= \
                     self._HANDOVER_MAX_ATTEMPTS
                 return {"state": "REFUSED",
@@ -16072,6 +16148,9 @@ class Phone:
                             0, self._HANDOVER_MAX_ATTEMPTS
                             - entry["attempts"])}
             entry["used"] = True
+            if not self._persist_handover():
+                return {"state": "REFUSED",
+                        "reason": "handover persistence failed"}
             return {"state": "ACCEPTED", "kind": kind,
                     "order_id": order_id, "driver_id": driver_id}
 
