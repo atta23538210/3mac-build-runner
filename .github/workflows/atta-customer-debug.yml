@@ -46,7 +46,7 @@ jobs:
           props=root/'gradle.properties'
           old=props.read_text() if props.exists() else ''
           old=re.sub(r'^org\.gradle\.jvmargs=.*$','',old,flags=re.M)
-          props.write_text(old+'\norg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\nkotlin.daemon.jvmargs=-Xmx2g\n')
+          props.write_text(old+'\norg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\nkotlin.daemon.jvmargs=-Xmx2g\nandroid.newDsl=false\n')
           print(g.read_text())
           PYEOF
       - name: Set up Java 17
@@ -152,7 +152,7 @@ jobs:
           props=root/'gradle.properties'
           old=props.read_text() if props.exists() else ''
           old=re.sub(r'^org\.gradle\.jvmargs=.*$','',old,flags=re.M)
-          props.write_text(old+'\norg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\nkotlin.daemon.jvmargs=-Xmx2g\n')
+          props.write_text(old+'\norg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\nkotlin.daemon.jvmargs=-Xmx2g\nandroid.newDsl=false\n')
           print(g.read_text())
           PYEOF
       - name: Set up Java 17
