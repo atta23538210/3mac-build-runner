@@ -146,7 +146,7 @@ jobs:
       - name: Force single ABI for Chaquopy
         working-directory: src
         run: |
-          cat >> apps/customer/android/app/build.gradle.kts <<'KTS'
+          cat >> apps/${{ matrix.app }}/android/app/build.gradle.kts <<'KTS'
 
           android {
               defaultConfig {
@@ -157,7 +157,7 @@ jobs:
               }
           }
           KTS
-          tail -10 apps/customer/android/app/build.gradle.kts
+          tail -10 apps/${{ matrix.app }}/android/app/build.gradle.kts
 
       # رقم النسخة الظاهر في التطبيق من نفس مصدر الحقيقة (pubspec) — مفيش رقم مكتوب بالإيد.
       - name: Read version name/code from pubspec and the source commit
