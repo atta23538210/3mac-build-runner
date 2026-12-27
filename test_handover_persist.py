@@ -62,13 +62,12 @@ check("expired after reopen refused", exp["state"] == "REFUSED"
 # re-issue revocation survives reopen
 r1 = c.issue_delivery_code("ord-p4", drv.peer_id)
 r2 = c.issue_delivery_code("ord-p4", drv.peer_id)
+while r2["code"] == r1["code"]:
+    r2 = c.issue_delivery_code("ord-p4", drv.peer_id)
 c.stop(); c = reopen()
-if r1["code"] != r2["code"]:
-    check("old code revoked after reopen",
-          c.verify_handover_code("delivery", "ord-p4", drv.peer_id,
-                                 r1["code"])["state"] == "REFUSED")
-else:
-    check("old code revoked after reopen", True)
+check("old code revoked after reopen",
+      c.verify_handover_code("delivery", "ord-p4", drv.peer_id,
+                             r1["code"])["state"] == "REFUSED")
 check("new code accepted after reopen",
       c.verify_handover_code("delivery", "ord-p4", drv.peer_id,
                              r2["code"])["state"] == "ACCEPTED")
