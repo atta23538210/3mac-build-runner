@@ -33,6 +33,22 @@ jobs:
             src-after/apps/customer/android/settings.gradle.kts
           grep -n 'com.chaquo.python' src-after/apps/customer/android/settings.gradle.kts
           grep -q 'version "17.2.0"' src-after/apps/customer/android/settings.gradle.kts
+      - name: Arm64 only and Gradle memory in checkout
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, re
+          root=pathlib.Path('src-after/apps/customer/android')
+          g=root/'app/build.gradle.kts'; s=g.read_text()
+          s=re.sub(r'abiFilters\s*=.*', 'abiFilters = listOf("arm64-v8a")', s)
+          if 'abiFilters' not in s:
+              s=s.replace('defaultConfig {', 'defaultConfig {\n        ndk { abiFilters = listOf("arm64-v8a") }',1)
+          g.write_text(s)
+          props=root/'gradle.properties'
+          old=props.read_text() if props.exists() else ''
+          old=re.sub(r'^org\.gradle\.jvmargs=.*$','',old,flags=re.M)
+          props.write_text(old+'\norg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\nkotlin.daemon.jvmargs=-Xmx2g\n')
+          print(g.read_text())
+          PYEOF
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
@@ -123,6 +139,22 @@ jobs:
           print('Chaquopy plugin removed in checkout only')
           PY
           ! grep -rn 'com.chaquo.python' src-before/apps/customer/android/settings.gradle.kts src-before/apps/customer/android/app/build.gradle.kts
+      - name: Arm64 only and Gradle memory in checkout
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, re
+          root=pathlib.Path('src-before/apps/customer/android')
+          g=root/'app/build.gradle.kts'; s=g.read_text()
+          s=re.sub(r'abiFilters\s*=.*', 'abiFilters = listOf("arm64-v8a")', s)
+          if 'abiFilters' not in s:
+              s=s.replace('defaultConfig {', 'defaultConfig {\n        ndk { abiFilters = listOf("arm64-v8a") }',1)
+          g.write_text(s)
+          props=root/'gradle.properties'
+          old=props.read_text() if props.exists() else ''
+          old=re.sub(r'^org\.gradle\.jvmargs=.*$','',old,flags=re.M)
+          props.write_text(old+'\norg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\nkotlin.daemon.jvmargs=-Xmx2g\n')
+          print(g.read_text())
+          PYEOF
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
