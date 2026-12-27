@@ -254,6 +254,7 @@ jobs:
       # إن الرابط بيرد فعلًا بنعلن النسخة على السيرفر. الإعلان مش بيعتمد على
       # GitHub من ناحية السيرفر خالص — السيرفر بيقرا الصف اللي بيكتبه الراوت.
       - name: Publish release + announce
+        if: false
         working-directory: src
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
