@@ -16030,7 +16030,10 @@ class Phone:
         count, or used flag is not on disk, or an app kill
         would resurrect it."""
         if not self.state_path:
-            return True
+            # Persistence is mandatory: no durable state means
+            # no code is issued or accepted, never a silent
+            # fall back to memory-only codes an app kill loses.
+            return False
         try:
             self._save_state()
         except Exception:
