@@ -3393,7 +3393,10 @@ SIGNED_TYPES = {"beacon", "challenge", "store", "fetch",
                 "commit", "accept", "quote", "challenge-request",
                 # v13.23-fix-E (N-C1): a restaurant's definitive
                 # refusal is a signed statement, not a bare string.
-                "refusal"}
+                "refusal",
+                # pickup/delivery handover code statement (the
+                # code itself never travels inside the statement).
+                "handover_code"}
 # "challenge-request" (v13.21-fix5) is the probe's signed request:
 # (see _probe_peer).  "refusal" (v13.23-fix-E, N-C1) is the
 # restaurant's signed definitive refusal of one commit.
@@ -8255,6 +8258,12 @@ class Phone:
         # input.
         self._executed_ts_repaired = 0
         self._consumed_quotes = {}  # quote_id -> expiry (single-use)
+        # Handover codes (pickup/delivery): (kind, order_id) ->
+        # {salt, code_hash, driver_id, expiry, attempts, used}.
+        # Only a salted hash is kept, never the code itself.
+        # In-memory by design: a restart drops live codes and the
+        # issuer re-issues; nothing here touches durable state.
+        self._handover_codes = {}
         self.orders_received = []
         self._orders_customer = []  # parallel to orders_received
         self.known = {}
@@ -15950,6 +15959,122 @@ class Phone:
                 if self.outbox_path:
                     _cap_dict(self._confirmed, MAX_CONFIRMED_CACHE)
                 return _strict_json(canonical(record))
+    # ---- pickup / delivery handover codes ---------------------
+    # The restaurant issues a pickup code the driver presents at
+    # collection; the customer issues a delivery code the driver
+    # presents at the door.  A code is 6 digits, bound to one
+    # confirmed order and one driver, single-use, expiring, and
+    # locked after 5 wrong guesses.  Only a salted hash is stored
+    # on the issuer; the signed statement that may travel to the
+    # driver carries the binding and expiry but never the code,
+    # so nobody but the issuer (who shows it to its owner) and
+    # the driver it is handed to ever sees it.
+    _HANDOVER_MAX_ATTEMPTS = 5
+    _HANDOVER_MAX_TTL = 86400
+
+    def _issue_handover(self, kind, order_id, driver_id, ttl):
+        want_role = "restaurant" if kind == "pickup" else "customer"
+        if self.role != want_role:
+            return {"state": "REFUSED",
+                    "reason": "only the %s issues a %s code"
+                              % (want_role, kind)}
+        if not _is_str(order_id, 1, 128) \
+                or not _is_str(driver_id, 1, 128) \
+                or not _is_int(ttl, 1, self._HANDOVER_MAX_TTL):
+            return {"state": "REFUSED", "reason": "bad handover request"}
+        code = "%06d" % secrets.randbelow(1000000)
+        salt = secrets.token_hex(16)
+        expiry = now_s() + ttl
+        code_hash = sha256_hex(
+            ("3mac-handover|%s|%s|%s|%s|%s"
+             % (kind, order_id, driver_id, salt, code)).encode())
+        with self._lock:
+            # Re-issuing replaces any prior code for this order:
+            # the old code stops working the moment a new one is
+            # minted, so a leaked code can be revoked by re-issue.
+            self._handover_codes[(kind, order_id)] = {
+                "salt": salt, "code_hash": code_hash,
+                "driver_id": driver_id, "expiry": expiry,
+                "attempts": 0, "used": False}
+        body = {"type": "handover_code", "proto": PROTOCOL_VERSION,
+                "kind": kind, "order_id": order_id,
+                "driver_id": driver_id, "issuer_id": self.peer_id,
+                "expiry": expiry}
+        statement = {**body, "sig": sign_body(self.key, body)}
+        return {"state": "ISSUED", "kind": kind,
+                "order_id": order_id, "driver_id": driver_id,
+                "code": code, "expiry": expiry,
+                "statement": statement}
+
+    def issue_pickup_code(self, order_id, driver_id, ttl=14400):
+        """Restaurant only: code the driver presents at pickup."""
+        return self._issue_handover("pickup", order_id,
+                                    driver_id, ttl)
+
+    def issue_delivery_code(self, order_id, driver_id, ttl=14400):
+        """Customer only: code the driver presents at delivery."""
+        return self._issue_handover("delivery", order_id,
+                                    driver_id, ttl)
+
+    def verify_handover_code(self, kind, order_id, driver_id,
+                             code, statement=None):
+        """Issuer-side check.  True exactly once for the right
+        code before expiry; every wrong guess counts toward the
+        lock, a used/expired/locked code never passes again, and
+        a statement whose signature or binding was tampered with
+        is refused before the code is even compared."""
+        if kind not in ("pickup", "delivery") \
+                or not _is_str(order_id, 1, 128) \
+                or not _is_str(driver_id, 1, 128) \
+                or not _is_str(code, 6, 6) or not code.isdigit():
+            return {"state": "REFUSED", "reason": "bad handover check"}
+        if statement is not None:
+            if not isinstance(statement, dict):
+                return {"state": "REFUSED",
+                        "reason": "bad handover statement"}
+            body = {k: v for k, v in statement.items() if k != "sig"}
+            if body.get("kind") != kind \
+                    or body.get("order_id") != order_id \
+                    or body.get("driver_id") != driver_id \
+                    or body.get("issuer_id") != self.peer_id \
+                    or not verify_body(self.key.pub_b64, body,
+                                       statement.get("sig")):
+                return {"state": "REFUSED",
+                        "reason": "handover statement mismatch"}
+        with self._lock:
+            entry = self._handover_codes.get((kind, order_id))
+            if entry is None:
+                return {"state": "REFUSED",
+                        "reason": "no live handover code"}
+            if entry["used"]:
+                return {"state": "REFUSED",
+                        "reason": "handover code already used"}
+            if entry["attempts"] >= self._HANDOVER_MAX_ATTEMPTS:
+                return {"state": "REFUSED",
+                        "reason": "handover code locked"}
+            if entry["expiry"] < now_s():
+                return {"state": "REFUSED",
+                        "reason": "handover code expired"}
+            expect = sha256_hex(
+                ("3mac-handover|%s|%s|%s|%s|%s"
+                 % (kind, order_id, entry["driver_id"],
+                    entry["salt"], code)).encode())
+            if driver_id != entry["driver_id"] \
+                    or not hmac.compare_digest(expect,
+                                               entry["code_hash"]):
+                entry["attempts"] += 1
+                locked = entry["attempts"] >= \
+                    self._HANDOVER_MAX_ATTEMPTS
+                return {"state": "REFUSED",
+                        "reason": "handover code locked" if locked
+                                  else "wrong handover code",
+                        "attempts_left": max(
+                            0, self._HANDOVER_MAX_ATTEMPTS
+                            - entry["attempts"])}
+            entry["used"] = True
+            return {"state": "ACCEPTED", "kind": kind,
+                    "order_id": order_id, "driver_id": driver_id}
+
     def propagate(self, record, retries=1, backoff=0.2):
         # candidate21-fix-r3 (AA12): total wall budget for the
         # whole call (see _PROPAGATE_BUDGET_SECONDS).
