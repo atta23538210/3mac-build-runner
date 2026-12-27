@@ -2,7 +2,8 @@
 """Pickup/delivery handover code tests. Exit 0 iff all pass."""
 import pathlib, sys, tempfile, time
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "build"))
+_here = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(_here / "build") if (_here / "build").is_dir() else str(_here))
 import v13 as v
 
 fails = []
