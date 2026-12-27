@@ -5,58 +5,104 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: write
 jobs:
   build:
-    name: Atta customer debug build
+    name: Atta customer debug build before/after Chaquopy
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: src/apps/customer
     steps:
-      - name: Checkout private source (3mac)
+      - name: Checkout private source before Chaquopy (muse/serverless)
+        uses: actions/checkout@v4
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: muse/serverless
+          path: src-before
+      - name: Checkout private source after Chaquopy (d147b41)
         uses: actions/checkout@v4
         with:
           repository: atta23538210/3mac
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           ref: d147b41a37168e364c313740ca9d906096b34b73
-          path: src
-      - name: Verify v13 blob
-        working-directory: src
+          path: src-after
+      - name: Verify refs and v13 blob
         run: |
-          BLOB=$(git rev-parse HEAD:apps/customer/android/app/src/main/python/v13.py)
+          echo "BEFORE_HEAD $(git -C src-before rev-parse HEAD)"
+          echo "AFTER_HEAD $(git -C src-after rev-parse HEAD)"
+          BLOB=$(git -C src-after rev-parse HEAD:apps/customer/android/app/src/main/python/v13.py)
           echo "v13 blob: $BLOB"
           test "$BLOB" = "1cadfd4c1b7d131533f5e84855bc0c62d4bf49a2"
+      - name: Atta build-path fix Chaquopy 17.2.0 for Gradle 9 / AGP 9.3.1
+        run: |
+          # Chaquopy 16.1.0 uses org.gradle.util.VersionNumber (removed in
+          # Gradle 9) and supports AGP up to 8.13 only. 17.2.0 supports
+          # AGP 9.5. Patch only this runner checkout; no app code is pushed.
+          sed -i 's/id("com.chaquo.python") version "16.1.0"/id("com.chaquo.python") version "17.2.0"/' \
+            src-after/apps/customer/android/settings.gradle.kts
+          grep -n 'com.chaquo.python' src-after/apps/customer/android/settings.gradle.kts
+          grep -q 'version "17.2.0"' src-after/apps/customer/android/settings.gradle.kts
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+      - name: Set up Python 3.12 for Chaquopy build
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.50.3'
           channel: stable
           cache: true
-      - name: Resolve dependencies
-        run: flutter pub get
-      - name: Build debug APK (temporary debug signing, trial only)
+      - name: Build debug APK before Chaquopy
+        working-directory: src-before/apps/customer
         run: |
-          for attempt in 1 2 3; do
-            if flutter build apk --debug --target-platform android-arm64 --dart-define=API_BASE=https://mac3-v3.752atta.workers.dev; then
-              exit 0
-            fi
-            echo "::warning::attempt $attempt failed, retry after 90s"
-            sleep 90
-          done
-          exit 1
-      - name: APK size
+          flutter pub get
+          flutter build apk --debug --target-platform android-arm64 --dart-define=API_BASE=https://example.invalid
+      - name: Build debug APK after Chaquopy
+        working-directory: src-after/apps/customer
         run: |
-          ls -l build/app/outputs/flutter-apk/
-          for f in build/app/outputs/flutter-apk/*.apk; do echo "APK_SIZE_BYTES $(stat -c%s "$f") $f"; sha256sum "$f"; done
-      - name: Upload APK artifact
+          flutter pub get
+          flutter build apk --debug --target-platform android-arm64 --dart-define=API_BASE=https://example.invalid
+      - name: APK sizes before/after
+        run: |
+          BEFORE=$(stat -c%s src-before/apps/customer/build/app/outputs/flutter-apk/app-debug.apk)
+          AFTER=$(stat -c%s src-after/apps/customer/build/app/outputs/flutter-apk/app-debug.apk)
+          echo "APK_SIZE_BEFORE_BYTES $BEFORE"
+          echo "APK_SIZE_AFTER_BYTES $AFTER"
+          echo "APK_SIZE_DIFF_BYTES $((AFTER - BEFORE))"
+          sha256sum src-before/apps/customer/build/app/outputs/flutter-apk/app-debug.apk \
+                    src-after/apps/customer/build/app/outputs/flutter-apk/app-debug.apk
+      - name: Upload APK artifacts retention 1 day
         uses: actions/upload-artifact@v4
         with:
-          name: atta-customer-debug-apk
-          path: src/apps/customer/build/app/outputs/flutter-apk/*.apk
+          name: atta-customer-debug-apks
+          path: |
+            src-before/apps/customer/build/app/outputs/flutter-apk/app-debug.apk
+            src-after/apps/customer/build/app/outputs/flutter-apk/app-debug.apk
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
+  download-and-delete:
+    name: Download artifacts then delete them
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: atta-customer-debug-apks
+          path: downloaded
+      - name: Verify downloaded sizes
+        run: find downloaded -name '*.apk' -exec ls -l {} \;
+      - name: Delete artifact after download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ID=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+            --jq '.artifacts[] | select(.name=="atta-customer-debug-apks") | .id')
+          echo "ARTIFACT_ID $ID"
+          test -n "$ID"
+          gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$ID"
+          echo "ARTIFACT_DELETED $ID"
