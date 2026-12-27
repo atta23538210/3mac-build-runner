@@ -1574,6 +1574,27 @@ def scalar_mult(k, point=G):
     return _to_affine(r0)
 
 
+def _joint_mult(u1, u2, q):
+    """u1*G + u2*q in ONE ladder (Shamir). Verify-only: u1/u2 are
+    public (hash + signature), so no secret timing is exposed;
+    sign() keeps the constant-shape ladder in scalar_mult.
+    Same result as scalar_mult(u1) + scalar_mult(u2, q)."""
+    g = (G[0], G[1], 1)
+    qq = (q[0], q[1], 1)
+    gq = _jadd(g, qq)
+    r = None
+    for bit in range(255, -1, -1):
+        r = _jdouble(r)
+        b1 = (u1 >> bit) & 1
+        b2 = (u2 >> bit) & 1
+        if b1 and b2:
+            r = _jadd(r, gq)
+        elif b1:
+            r = _jadd(r, g)
+        elif b2:
+            r = _jadd(r, qq)
+    return _to_affine(r)
+
 def _rfc6979_k(priv, digest):
     bx = priv.to_bytes(32, "big")
     bh = (int.from_bytes(digest, "big") % N).to_bytes(32, "big")
@@ -2002,16 +2023,7 @@ def _verify_uncached(pub_b64, data: bytes, sig_b64) -> bool:
         z = int.from_bytes(hashlib.sha256(bytes(data)).digest(), "big")
         w = pow(s, -1, N)
         u1, u2 = z * w % N, r * w % N
-        p1 = scalar_mult(u1)
-        p2 = scalar_mult(u2, q)
-        if p1 is None and p2 is None:
-            return False
-        if p1 is None:
-            pt = p2
-        elif p2 is None:
-            pt = p1
-        else:
-            pt = _to_affine(_jadd((*p1, 1), (*p2, 1)))
+        pt = _joint_mult(u1 % N, u2 % N, q)
         return pt is not None and pt[0] % N == r
     except _EXPECTED_ERRORS:
         return False
