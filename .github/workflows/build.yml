@@ -307,7 +307,7 @@ jobs:
           set -o pipefail
           for attempt in 1 2 3; do
             echo "::group::flutter build apk — attempt $attempt"
-            case "$APP" in customer) BN=11019;; partner) BN=11116;; driver) BN=11216;; admin) BN=11322;; *) BN=12001;; esac; if flutter build apk --release --build-number=$BN --target-platform ${{ inputs.target_platform || 'android-arm64' }} \
+            case "${{ matrix.app }}" in customer) BN=11019;; partner) BN=11116;; driver) BN=11216;; admin) BN=11322;; *) BN=12001;; esac; sed -i -E "s/^(version: [^+]+)\+.*/\1+$BN/" pubspec.yaml; grep '^version:' pubspec.yaml; if flutter build apk --release --build-number=$BN --target-platform ${{ inputs.target_platform || 'android-arm64' }} \
               --dart-define=API_BASE=${{ inputs.api_base || 'https://mac3-v3.752atta.workers.dev' }} \
               --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }} \
               --dart-define=APP_VERSION_CODE=$BN \
@@ -367,7 +367,7 @@ jobs:
           CERT="$("$BT/apksigner" verify --print-certs "$APK" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')"
           EXPECTED="b7da3182182ba3cb7a0103c42c1dd5701bf5220399d1b270825fa723542d346b"
           echo "app=${{ matrix.app }}"
-          echo "versionCode=$VC"
+          echo "versionCode=$VC"; case "${{ matrix.app }}" in customer) EXP=11019;; partner) EXP=11116;; driver) EXP=11216;; admin) EXP=11322;; *) EXP=12001;; esac; [ "$VC" = "$EXP" ] || { echo "::error::versionCode $VC != expected $EXP"; exit 1; }
           echo "certSha256=$CERT"
           [ "$CERT" = "$EXPECTED" ] || { echo "::error::${{ matrix.app }} signing certificate mismatch"; exit 1; }
           echo "OK: ${{ matrix.app }} signed with the release certificate (versionCode $VC)"
