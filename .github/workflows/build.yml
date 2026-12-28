@@ -157,7 +157,19 @@ jobs:
           beforeSettings { settings ->
               settings.pluginManagement {
                   repositories {
+                      // Mirrors first (Maven Central 429 bypass), then the
+                      // full standard set. Run 165: mirrors-only here lost
+                      // gradlePluginPortal, so org.gradle.kotlin.kotlin-dsl
+                      // 6.5.7 (Plugin Portal marker only) could not resolve
+                      // in any of the 4 apps. Do not drop any of these.
                       mirrors.each { u -> maven { url = u } }
+                      google()
+                      gradlePluginPortal()
+                      // mavenCentral LAST: mirrors already cover Central,
+                      // and a 429 from repo.maven.apache.org aborts
+                      // resolution instead of falling through to the
+                      // Plugin Portal for portal-only plugin markers.
+                      mavenCentral()
                   }
               }
               // Apps declare google()/mavenCentral() in project build.gradle
