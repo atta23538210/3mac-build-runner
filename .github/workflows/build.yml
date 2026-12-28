@@ -20,9 +20,9 @@ on:
         required: false
         default: 'android-arm64'
       split_per_abi:
-        description: 'true = APK لكل معمارية · false = APK واحد universal'
+        description: 'مهمل: التقسيم ممنوع مع Chaquopy arm64 — دايمًا APK واحد arm64'
         required: false
-        default: 'true'
+        default: 'false'
       skip_gate:
         description: 'تخطي بوابة التستات (لازم سبب واضح) — true/false'
         required: false
@@ -290,7 +290,7 @@ jobs:
           set -o pipefail
           for attempt in 1 2 3; do
             echo "::group::flutter build apk — attempt $attempt"
-            if flutter build apk --release ${{ inputs.split_per_abi == 'true' && '--split-per-abi' || '' }} --target-platform ${{ inputs.target_platform || 'android-arm64' }} \
+            if flutter build apk --release --target-platform ${{ inputs.target_platform || 'android-arm64' }} \
               --dart-define=API_BASE=${{ inputs.api_base || 'https://mac3-v3.752atta.workers.dev' }} \
               --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }} \
               --dart-define=APP_VERSION_CODE=${{ steps.ver.outputs.version_code }} \
