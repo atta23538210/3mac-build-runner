@@ -130,8 +130,9 @@ jobs:
             exit 0
           fi
           for app in customer partner driver admin; do
-            out="apps/$app/assets/serverless/registry.jsonl"
-            mkdir -p "apps/$app/assets/serverless"
+            # بره المصدر: المولّد بيرفض يكتب فوق registry.jsonl موجود في src
+            out="$RUNNER_TEMP/registry/$app/registry.jsonl"
+            mkdir -p "$(dirname "$out")"
             node integration/registry/make-registry.mjs issue \
               --root "$RUNNER_TEMP/root-key.pem" \
               --actors integration/registry/actors.json \
@@ -158,7 +159,7 @@ jobs:
             echo "::warning::مفيش ORDERLOG_BACKUP_KEY — السجل اتولّد بس ماترفعش للناقل."
             exit 0
           fi
-          REG="apps/customer/assets/serverless/registry.jsonl"
+          REG="$RUNNER_TEMP/registry/customer/registry.jsonl"
           if [ ! -s "$REG" ]; then
             echo "::warning::مفيش registry.jsonl — مفيش حاجة ترفع."
             exit 0
@@ -229,11 +230,10 @@ jobs:
           echo "OK: السجل الموقّع اتحدّث على الناقل (seq=$SEQ)"
 
       - name: رفع الملفات المولّدة
-        if: ${{ hashFiles('src/apps/*/assets/serverless/registry.jsonl') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: serverless-registry
-          path: src/apps/*/assets/serverless/registry.jsonl
+          path: ${{ runner.temp }}/registry/*/registry.jsonl
           if-no-files-found: warn
 
       - name: مسح المفتاح المؤقت
