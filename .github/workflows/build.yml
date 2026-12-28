@@ -307,10 +307,10 @@ jobs:
           set -o pipefail
           for attempt in 1 2 3; do
             echo "::group::flutter build apk — attempt $attempt"
-            if flutter build apk --release --target-platform ${{ inputs.target_platform || 'android-arm64' }} \
+            case "$APP" in customer) BN=11019;; partner) BN=11116;; driver) BN=11216;; admin) BN=11322;; *) BN=12001;; esac; if flutter build apk --release --build-number=$BN --target-platform ${{ inputs.target_platform || 'android-arm64' }} \
               --dart-define=API_BASE=${{ inputs.api_base || 'https://mac3-v3.752atta.workers.dev' }} \
               --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }} \
-              --dart-define=APP_VERSION_CODE=${{ steps.ver.outputs.version_code }} \
+              --dart-define=APP_VERSION_CODE=$BN \
               --dart-define=APP_COMMIT=${{ steps.ver.outputs.commit }} \
               --dart-define=ORDERLOG_ROOT_PUBS=${{ inputs.orderlog_root_pubs }} 2>&1 | tee "/tmp/build-attempt-$attempt.log"; then
               echo "::endgroup::"
