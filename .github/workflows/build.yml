@@ -147,52 +147,53 @@ jobs:
         working-directory: .
         run: |
           mkdir -p "$HOME/.gradle/init.d"
-          cat > "$HOME/.gradle/init.d/3mac-maven-mirror.gradle" <<'GRADLE'
+          # File MUST end .init.gradle or Gradle 9 may not load it (164 diag).
+          cat > "$HOME/.gradle/init.d/3mac-maven-mirror.init.gradle" <<'GRADLE'
           def mirrors = [
               'https://maven-central.storage-download.googleapis.com/maven2',
               'https://repo1.maven.org/maven2'
           ]
+          println "3MAC-MIRROR-INIT-LOADED"
           beforeSettings { settings ->
               settings.pluginManagement {
                   repositories {
-                      mirrors.each { u -> maven { url = uri(u) } }
+                      mirrors.each { u -> maven { url = u } }
                   }
               }
-              try {
-                  settings.dependencyResolutionManagement {
-                      repositories {
-                          mirrors.each { u -> maven { url = uri(u) } }
-                      }
-                  }
-              } catch (Exception ignored) {}
-          }
-          // NOTE: no allprojects { repositories } here. Flutter settings.gradle.kts
-          // sets RepositoriesMode.FAIL_ON_PROJECT_REPOS, so adding project
-          // repositories from an init script fails the build (run 162).
-          // Mirrors in pluginManagement + dependencyResolutionManagement
-          // above are enough: they are checked before mavenCentral().
-          allprojects {
-              buildscript {
+              // Apps declare google()/mavenCentral() in project build.gradle
+              // and settings has no dependencyResolutionManagement, so the
+              // default PREFER_PROJECT ignores settings repos entirely.
+              // PREFER_SETTINGS + full repo list makes mirrors actually used.
+              settings.dependencyResolutionManagement {
+                  repositoriesMode.set(
+                      org.gradle.api.initialization.resolve.RepositoriesMode.PREFER_SETTINGS)
                   repositories {
-                      mirrors.each { u -> maven { url = uri(u) } }
+                      mirrors.each { u -> maven { url = u } }
+                      google()
+                      mavenCentral()
                   }
               }
           }
+          // NOTE: no allprojects block. Runs 162/164 failed every attempt in
+          // ~12s (deterministic), vs ~45s/attempt in run 161 pre-mirror.
           GRADLE
-          cat "$HOME/.gradle/init.d/3mac-maven-mirror.gradle"
+          cat "$HOME/.gradle/init.d/3mac-maven-mirror.init.gradle"
 
       # كاش Gradle + pub: الاعتماديات اللي اتنزلت مرة ما تتنزلش تاني،
       # فحتى لو المرآة وقعت البناء يكمل من الكاش.
-      - name: Cache Gradle and pub dependencies
-        uses: actions/cache@v4
+      # restore/save split: actions/cache post-save is skipped when the job
+      # fails (runs 162/164), so the cache never warmed. Save runs always.
+      - name: Restore Gradle and pub cache
+        id: gradle-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.gradle/caches/modules-2
             ~/.gradle/wrapper
             ~/.pub-cache
-          key: gradle-v1-${{ matrix.app }}-${{ hashFiles('src/**/pubspec.lock', 'src/**/build.gradle.kts', 'src/**/settings.gradle.kts', 'src/**/gradle-wrapper.properties') }}
+          key: gradle-v2-${{ matrix.app }}-${{ hashFiles('src/**/pubspec.lock', 'src/**/build.gradle.kts', 'src/**/settings.gradle.kts', 'src/**/gradle-wrapper.properties') }}
           restore-keys: |
-            gradle-v1-${{ matrix.app }}-
+            gradle-v2-${{ matrix.app }}-
 
       - name: Toolchain versions
         run: |
@@ -274,7 +275,7 @@ jobs:
       # وقت للتاني، فالبناء بيفشل من غير أي مشكلة في الكود. ٣ محاولات بمهلة.
       - name: Build release APK
         run: |
-          set -e
+          set -o pipefail
           for attempt in 1 2 3; do
             echo "::group::flutter build apk — attempt $attempt"
             if flutter build apk --release ${{ inputs.split_per_abi == 'true' && '--split-per-abi' || '' }} --target-platform ${{ inputs.target_platform || 'android-arm64' }} \
@@ -282,16 +283,33 @@ jobs:
               --dart-define=APP_VERSION=${{ steps.ver.outputs.version_name }} \
               --dart-define=APP_VERSION_CODE=${{ steps.ver.outputs.version_code }} \
               --dart-define=APP_COMMIT=${{ steps.ver.outputs.commit }} \
-              --dart-define=ORDERLOG_ROOT_PUBS=${{ inputs.orderlog_root_pubs }}; then
+              --dart-define=ORDERLOG_ROOT_PUBS=${{ inputs.orderlog_root_pubs }} 2>&1 | tee "/tmp/build-attempt-$attempt.log"; then
               echo "::endgroup::"
               exit 0
             fi
             echo "::endgroup::"
-            echo "::warning::attempt $attempt failed (غالبًا 429 من Maven Central) — إعادة محاولة بعد ٩٠ ثانية"
-            sleep 90
+            # Surface the real first error as an annotation: job logs need
+            # admin rights, annotations are public (runs 161-164 hid cause).
+            grep -m 5 -iE 'FAILURE:|What went wrong|Could not|error:|429|Too Many' "/tmp/build-attempt-$attempt.log" | while IFS= read -r line; do
+              echo "::error::attempt $attempt: $line"
+            done
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::attempt $attempt failed — إعادة محاولة بعد ٩٠ ثانية"
+              sleep 90
+            fi
           done
           echo "::error::البناء فشل بعد ٣ محاولات"
           exit 1
+
+      - name: Save Gradle and pub cache
+        if: always() && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+            ~/.pub-cache
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       - name: Show outputs
         run: |
