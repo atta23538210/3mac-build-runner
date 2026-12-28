@@ -417,7 +417,7 @@ jobs:
       # إن الرابط بيرد فعلًا بنعلن النسخة على السيرفر. الإعلان مش بيعتمد على
       # GitHub من ناحية السيرفر خالص — السيرفر بيقرا الصف اللي بيكتبه الراوت.
       - name: Publish release + announce
-        if: false
+
         working-directory: src
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -440,7 +440,7 @@ jobs:
           python3 - "$APP" "$CODE" "$NAME" "$SHA" "$SIZE" > "/tmp/mf-$APP/manifest.json" <<'PYEOF'
           import json, sys
           app, code, name, sha, size = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5])
-          print(json.dumps({"apps": {app: {"version_code": code, "version_name": name,
+          print(json.dumps({"apps": {app: {"version_code": code, "min_version_code": code, "version_name": name,
             "file": f"{app}-{code}.apk", "sha256": sha, "size": size,
             "notes": f"{app} {code}"}}}, ensure_ascii=False))
           PYEOF
@@ -470,7 +470,7 @@ jobs:
           BODY="$(python3 - "$APP" "$CODE" "$NAME" "$DL" "$SHA" "$SIZE" <<'PYEOF'
           import json, sys
           app, code, name, url, sha, size = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6])
-          print(json.dumps({"app": app, "version_code": code, "version_name": name,
+          print(json.dumps({"app": app, "version_code": code, "min_version_code": code, "version_name": name,
             "url": url, "sha256": sha, "size": size, "notes": f"{app} {code}"}))
           PYEOF
           )"
