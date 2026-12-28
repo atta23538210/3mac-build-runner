@@ -98,6 +98,59 @@ jobs:
           channel: stable
           cache: true
 
+      # مرآة Maven Central الرسمية من Google + repo1 قبل mavenCentral:
+      # repo.maven.apache.org بيرد 429 على runners GitHub وبيوقع البناء.
+      # Init script في ~/.gradle بيحقن المرآة في pluginManagement وكل
+      # المشاريع من غير تعديل كود التطبيقات.
+      - name: Maven Central mirror (bypass 429)
+        working-directory: .
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/3mac-maven-mirror.gradle" <<'GRADLE'
+          def mirrors = [
+              'https://maven-central.storage-download.googleapis.com/maven2',
+              'https://repo1.maven.org/maven2'
+          ]
+          beforeSettings { settings ->
+              settings.pluginManagement {
+                  repositories {
+                      mirrors.each { u -> maven { url = uri(u) } }
+                  }
+              }
+              try {
+                  settings.dependencyResolutionManagement {
+                      repositories {
+                          mirrors.each { u -> maven { url = uri(u) } }
+                      }
+                  }
+              } catch (Exception ignored) {}
+          }
+          allprojects {
+              buildscript {
+                  repositories {
+                      mirrors.each { u -> maven { url = uri(u) } }
+                  }
+              }
+              repositories {
+                  mirrors.each { u -> maven { url = uri(u) } }
+              }
+          }
+          GRADLE
+          cat "$HOME/.gradle/init.d/3mac-maven-mirror.gradle"
+
+      # كاش Gradle + pub: الاعتماديات اللي اتنزلت مرة ما تتنزلش تاني،
+      # فحتى لو المرآة وقعت البناء يكمل من الكاش.
+      - name: Cache Gradle and pub dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+            ~/.pub-cache
+          key: gradle-v1-${{ matrix.app }}-${{ hashFiles('src/**/pubspec.lock', 'src/**/build.gradle.kts', 'src/**/settings.gradle.kts', 'src/**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-v1-${{ matrix.app }}-
+
       - name: Toolchain versions
         run: |
           flutter --version
