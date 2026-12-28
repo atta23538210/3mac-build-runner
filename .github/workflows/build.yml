@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: 'Branch, tag or SHA of atta23538210/3mac to build'
+        description: 'Branch, tag, full or short SHA of atta23538210/3mac to build'
         required: false
         default: 'main'
       api_base:
@@ -43,19 +43,59 @@ jobs:
   gate:
     name: تستات الكوميت خضرا؟
     runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
     steps:
+      # Run 163: source_ref=d6ce3616 (short SHA) وقّع checkout — actions/checkout
+      # بيعامل أي ref مش 40 حرف hex كاسم فرع/تاج ويدوّر عليه في الريموت فبيفشل.
+      # الحل: القصير (7-39 hex) بيتحل محليًا بعد جلب كل الفروع مرة واحدة هنا،
+      # والبوابة بتمرر الـSHA الكامل لمهام البناء. الفرع/التاج/الكامل زي ما هما.
+      - name: Detect short SHA
+        id: refkind
+        env:
+          SOURCE_REF: ${{ inputs.source_ref || 'main' }}
+        run: |
+          if printf '%s' "$SOURCE_REF" | grep -Eq '^[0-9a-fA-F]{7,39}$'; then
+            echo "short=true" >> "$GITHUB_OUTPUT"
+            echo "source_ref قصير ($SOURCE_REF) — هيتحل محليًا"
+          else
+            echo "short=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: steps.refkind.outputs.short != 'true'
         with:
           repository: atta23538210/3mac
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           ref: ${{ inputs.source_ref || 'main' }}
+      - uses: actions/checkout@v4
+        if: steps.refkind.outputs.short == 'true'
+        with:
+          repository: atta23538210/3mac
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          fetch-depth: 0
+      - name: Resolve source_ref to full SHA
+        id: resolve
+        env:
+          SOURCE_REF: ${{ inputs.source_ref || 'main' }}
+        run: |
+          set -e
+          SHA=$(git rev-parse --verify --quiet "$SOURCE_REF^{commit}" \
+             || git rev-parse --verify --quiet "origin/$SOURCE_REF^{commit}" \
+             || true)
+          if [ -z "$SHA" ]; then
+            echo "::error::source_ref '$SOURCE_REF' مش فرع ولا تاج ولا كوميت موجود في atta23538210/3mac"
+            exit 1
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "source_ref=$SOURCE_REF -> $SHA"
       - name: تحقق من علامة النجاح
+        env:
+          SHA: ${{ steps.resolve.outputs.sha }}
         run: |
           if [ "${{ inputs.skip_gate }}" = "true" ]; then
             echo "::warning::البوابة اتخطّت بطلب يدوي (skip_gate=true)"
             exit 0
           fi
-          SHA=$(git rev-parse HEAD)
           echo "الكوميت المطلوب بناءه: $SHA"
           if curl -sf -o /dev/null -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
              "https://api.github.com/repos/atta23538210/3mac-build-runner/contents/state/pass-$SHA"; then
@@ -82,7 +122,8 @@ jobs:
         with:
           repository: atta23538210/3mac
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          ref: ${{ inputs.source_ref || 'main' }}
+          # SHA كامل دايمًا من البوابة (run 163: القصير بيوقع checkout)
+          ref: ${{ needs.gate.outputs.sha }}
           path: src
 
       - name: Set up Java 17
