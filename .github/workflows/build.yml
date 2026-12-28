@@ -125,14 +125,16 @@ jobs:
                   }
               } catch (Exception ignored) {}
           }
+          // NOTE: no allprojects { repositories } here. Flutter settings.gradle.kts
+          // sets RepositoriesMode.FAIL_ON_PROJECT_REPOS, so adding project
+          // repositories from an init script fails the build (run 162).
+          // Mirrors in pluginManagement + dependencyResolutionManagement
+          // above are enough: they are checked before mavenCentral().
           allprojects {
               buildscript {
                   repositories {
                       mirrors.each { u -> maven { url = uri(u) } }
                   }
-              }
-              repositories {
-                  mirrors.each { u -> maven { url = uri(u) } }
               }
           }
           GRADLE
